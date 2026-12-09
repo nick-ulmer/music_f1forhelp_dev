@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    GOES AT: app/src/debug/res/xml/network_security_config.xml
+
+    Create the folders src/debug/res/xml/ yourself; Studio does not make them.
+
+    WHY A SECOND FILE RATHER THAN ONE FILE WITH AN EXCEPTION
+        A resource in src/debug REPLACES the one of the same name in src/main
+        when you build the debug variant, and is absent from a release build.
+        So this file is how "allow plain HTTP while developing" is expressed
+        without weakening the released app at all.
+
+        Note that <debug-overrides> cannot do this job: that element only accepts
+        <trust-anchors>, so it can add a certificate authority for debug builds
+        but cannot permit cleartext. Replacing the whole file per build type is
+        the way this is actually done.
+
+    WHAT THIS ALLOWS
+        Plain HTTP to anything, in debug builds only. That covers:
+
+          http://10.0.2.2:8001        your PC's localhost, seen from the emulator
+          http://192.168.x.x:8001     your PC on the LAN, seen from a real phone
+
+        Two things to remember if you use the LAN address:
+          - your compose file currently binds loopback only
+            ("127.0.0.1:${MUSIC_PORT:-8001}:8000"), so drop the "127.0.0.1:"
+            part or the port is not reachable from the phone at all
+          - Windows Firewall will probably still block it until you allow it
+
+        ngrok avoids both problems, since it is real HTTPS from the phone's point
+        of view and needs nothing on your network.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <!-- Also trust anything you have installed on the device yourself,
+                 which is what makes a locally generated certificate work if you
+                 ever decide to test over HTTPS on the LAN. -->
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

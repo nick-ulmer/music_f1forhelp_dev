@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    GOES AT: app/src/main/res/xml/network_security_config.xml
+
+    The release configuration: HTTPS only.
+
+    Android has blocked plain HTTP by default since Android 9 for apps built
+    against modern SDKs, and that default is the right one here. Both the
+    addresses you will actually use are HTTPS:
+
+        https://music.f1forhelp.dev     the real server, behind Cloudflare
+        https://<something>.ngrok-free.app   an ngrok tunnel
+
+    So nothing has to be relaxed for normal use. The separate copy of this file
+    in src/debug/res/xml/ is what allows plain HTTP, and it applies ONLY to
+    debug builds - see the comments there.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <!-- The device's own list of certificate authorities. Nothing custom
+                 is needed: Cloudflare and ngrok both use ordinary public
+                 certificates that any Android 8 device already trusts. -->
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
