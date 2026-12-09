@@ -34,47 +34,77 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.music_f1forhelp_dev.AppState
+import com.example.music_f1forhelp_dev.data.SyncedPlaylistRecord
+import com.example.music_f1forhelp_dev.data.SyncedTrackRecord
 import com.example.music_f1forhelp_dev.data.Track
 import com.example.music_f1forhelp_dev.data.TrackSyncStatus
+import com.example.music_f1forhelp_dev.data.WantedPlaylist
 import com.example.music_f1forhelp_dev.data.formatDuration
 import com.example.music_f1forhelp_dev.data.formatSize
 import com.example.music_f1forhelp_dev.ui.components.StatusPill
 import com.example.music_f1forhelp_dev.ui.components.middleEllipsis
 
-private enum class TrackFilter(val label: String) {
+private enum class SyncFilter(val label: String) {
     ALL("All"),
-    MISSING("Missing"),
-    CHANGED("Changed"),
-    UP_TO_DATE("Synced"),
+    DOWNLOAD("Download"),
+    MOVE("Move"),
+    REMOVE("Remove"),
+    SYNCED("Synced"),
+    PLAYLISTS("Playlists"),
 }
 
 @Composable
 fun SyncScreen() {
     var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(TrackFilter.ALL) }
+    var filter by remember { mutableStateOf(SyncFilter.ALL) }
 
     val plan = AppState.plan
-    val allTracks = AppState.tracks
-    val selectedIds = AppState.selectedTrackIds
+    val syncTracks = remember(AppState.tracks) {
+        AppState.tracks.filter { it.inSyncSet }
+    }
+    val moveFromBySongId = remember(plan) {
+        plan?.toMove?.associate { it.track.songId to it.fromPath } ?: emptyMap()
+    }
+    val selectedIds = AppState.selectedSongIds
 
-    val filteredTracks = remember(allTracks, plan, search, filter) {
+    val filteredTracks = remember(syncTracks, plan, search, filter) {
+        if (filter == SyncFilter.REMOVE || filter == SyncFilter.PLAYLISTS) return@remember emptyList()
         val q = search.trim().lowercase()
-        allTracks.filter { track ->
+        syncTracks.filter { track ->
             val matchesFilter = when (filter) {
-                TrackFilter.ALL -> true
-                TrackFilter.MISSING -> plan?.statusOf(track) == TrackSyncStatus.MISSING
-                TrackFilter.CHANGED -> plan?.statusOf(track) == TrackSyncStatus.CHANGED
-                TrackFilter.UP_TO_DATE -> plan?.statusOf(track) == TrackSyncStatus.UP_TO_DATE
+                SyncFilter.ALL -> true
+                SyncFilter.DOWNLOAD -> plan?.statusOf(track) == TrackSyncStatus.DOWNLOAD
+                SyncFilter.MOVE -> plan?.statusOf(track) == TrackSyncStatus.MOVE
+                SyncFilter.SYNCED -> plan?.statusOf(track) == TrackSyncStatus.UP_TO_DATE
+                SyncFilter.REMOVE, SyncFilter.PLAYLISTS -> false
             }
             if (!matchesFilter) return@filter false
-            if (q.isEmpty()) true
-            else {
-                track.title.lowercase().contains(q) ||
-                    track.artist.lowercase().contains(q) ||
-                    (track.album?.lowercase()?.contains(q) == true) ||
-                    track.filePath.lowercase().contains(q)
-            }
+            matchesQuery(track, q)
         }
+    }
+
+    val filteredRemovals = remember(plan, search, filter) {
+        if (filter != SyncFilter.REMOVE && filter != SyncFilter.ALL) return@remember emptyList()
+        val removals = plan?.toRemoveTracks ?: emptyList()
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) removals
+        else removals.filter { it.path.lowercase().contains(q) || it.songId.contains(q) }
+    }
+
+    val filteredWantedPlaylists = remember(AppState.wantedPlaylists, search, filter) {
+        if (filter != SyncFilter.PLAYLISTS) return@remember emptyList()
+        val q = search.trim().lowercase()
+        AppState.wantedPlaylists.filter {
+            q.isEmpty() || it.name.lowercase().contains(q) || it.file.lowercase().contains(q)
+        }
+    }
+
+    val filteredRemovedPlaylists = remember(plan, search, filter) {
+        if (filter != SyncFilter.PLAYLISTS && filter != SyncFilter.REMOVE) return@remember emptyList()
+        val list = plan?.playlistsToRemove ?: emptyList()
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) list
+        else list.filter { it.file.lowercase().contains(q) }
     }
 
     LazyColumn(
@@ -114,21 +144,21 @@ fun SyncScreen() {
                     Spacer(Modifier.height(8.dp))
 
                     when {
-                        allTracks.isEmpty() -> {
+                        AppState.tracks.isEmpty() -> {
                             Text(
                                 text = "No catalog loaded yet",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "Tap Refresh to fetch the library from your server.",
+                                text = "Tap Refresh to fetch library.db from your server.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         plan == null -> {
                             Text(
-                                text = "${allTracks.size} tracks on server",
+                                text = "${syncTracks.size} tracks in sync set",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -139,21 +169,26 @@ fun SyncScreen() {
                             )
                         }
                         else -> {
-                            val needed = plan.toDownload.size
-                            val toRemove = plan.extra.size
+                            val plChanges = plan.playlistsToWrite.size + plan.playlistsToRemove.size
                             Text(
-                                text = when {
-                                    !plan.hasChanges -> "All ${plan.upToDate.size} tracks in sync"
-                                    needed > 0 && toRemove > 0 -> "$needed to download (${formatSize(plan.bytesToDownload)}) · $toRemove to remove"
-                                    needed > 0 -> "$needed to download (${formatSize(plan.bytesToDownload)})"
-                                    else -> "$toRemove local file(s) to remove"
+                                text = if (!plan.hasChanges) {
+                                    "All ${plan.upToDate.size} tracks & ${AppState.wantedPlaylists.size} playlists in sync"
+                                } else {
+                                    buildList {
+                                        if (plan.toDownload.isNotEmpty()) {
+                                            add("${plan.toDownload.size} download (${formatSize(plan.bytesToDownload)})")
+                                        }
+                                        if (plan.toMove.isNotEmpty()) add("${plan.toMove.size} move")
+                                        if (plan.toRemoveTracks.isNotEmpty()) add("${plan.toRemoveTracks.size} remove")
+                                        if (plChanges > 0) add("$plChanges playlist(s)")
+                                    }.joinToString(" · ")
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "${plan.missing.size} missing · ${plan.changed.size} changed · ${plan.upToDate.size} synced · ${plan.extra.size} to remove",
+                                text = "${plan.toDownload.size} download · ${plan.toMove.size} move · ${plan.toRemoveTracks.size} remove · ${plan.upToDate.size} synced · ${AppState.wantedPlaylists.size} playlists",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -174,7 +209,7 @@ fun SyncScreen() {
                             Text("↻ Refresh")
                         }
                         Button(
-                            onClick = { AppState.syncMissingAndChanged() },
+                            onClick = { AppState.syncAll() },
                             enabled = !AppState.busy && AppState.folder != null && (plan?.hasChanges == true),
                             modifier = Modifier.weight(1f),
                         ) {
@@ -195,7 +230,10 @@ fun SyncScreen() {
                                 },
                                 enabled = !AppState.busy,
                             ) {
-                                Text(if (selectedIds.isEmpty()) "Select needed" else "Clear (${selectedIds.size})")
+                                Text(
+                                    if (selectedIds.isEmpty()) "Select downloads"
+                                    else "Clear (${selectedIds.size})"
+                                )
                             }
                         }
                     }
@@ -229,12 +267,12 @@ fun SyncScreen() {
             }
         }
 
-        if (allTracks.isNotEmpty()) {
+        if (syncTracks.isNotEmpty() || (plan?.toRemoveTracks?.isNotEmpty() == true) || AppState.wantedPlaylists.isNotEmpty()) {
             item {
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
-                    placeholder = { Text("Search title, artist, album, or path…") },
+                    placeholder = { Text("Search title, artist, album, folder, or song ID…") },
                     singleLine = true,
                     trailingIcon = if (search.isNotEmpty()) {
                         {
@@ -252,12 +290,14 @@ fun SyncScreen() {
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(TrackFilter.entries) { entry ->
+                    items(SyncFilter.entries) { entry ->
                         val countLabel = when (entry) {
-                            TrackFilter.ALL -> "${entry.label} (${allTracks.size})"
-                            TrackFilter.MISSING -> "${entry.label} (${plan?.missing?.size ?: 0})"
-                            TrackFilter.CHANGED -> "${entry.label} (${plan?.changed?.size ?: 0})"
-                            TrackFilter.UP_TO_DATE -> "${entry.label} (${plan?.upToDate?.size ?: 0})"
+                            SyncFilter.ALL -> "${entry.label} (${syncTracks.size})"
+                            SyncFilter.DOWNLOAD -> "${entry.label} (${plan?.toDownload?.size ?: 0})"
+                            SyncFilter.MOVE -> "${entry.label} (${plan?.toMove?.size ?: 0})"
+                            SyncFilter.REMOVE -> "${entry.label} (${plan?.toRemoveTracks?.size ?: 0})"
+                            SyncFilter.SYNCED -> "${entry.label} (${plan?.upToDate?.size ?: 0})"
+                            SyncFilter.PLAYLISTS -> "${entry.label} (${AppState.wantedPlaylists.size})"
                         }
                         FilterChip(
                             selected = filter == entry,
@@ -268,15 +308,38 @@ fun SyncScreen() {
                 }
             }
 
-            items(filteredTracks, key = { it.id }) { track ->
+            if (filteredRemovals.isNotEmpty()) {
+                items(filteredRemovals, key = { "rm:${it.songId}" }) { rec ->
+                    RemovalRow(rec)
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                }
+            }
+
+            if (filteredRemovedPlaylists.isNotEmpty()) {
+                items(filteredRemovedPlaylists, key = { "rmpl:${it.file}" }) { pl ->
+                    RemovedPlaylistRow(pl)
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                }
+            }
+
+            if (filteredWantedPlaylists.isNotEmpty()) {
+                val dirtyFiles = plan?.playlistsToWrite?.mapTo(HashSet()) { it.file } ?: emptySet()
+                items(filteredWantedPlaylists, key = { "pl:${it.file}" }) { pl ->
+                    PlaylistRow(pl, needsWrite = pl.file in dirtyFiles)
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                }
+            }
+
+            items(filteredTracks, key = { it.songId }) { track ->
                 val status = plan?.statusOf(track)
-                val isSelected = track.id in selectedIds
+                val isSelected = track.songId in selectedIds
                 TrackRow(
                     track = track,
                     status = status,
+                    moveFromPath = moveFromBySongId[track.songId],
                     selected = isSelected,
                     enabled = !AppState.busy,
-                    onToggleSelect = { AppState.toggleTrackSelection(track.id) },
+                    onToggleSelect = { AppState.toggleTrackSelection(track.songId) },
                     onDownloadOne = { AppState.downloadSingleTrack(track) },
                 )
                 HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -285,10 +348,20 @@ fun SyncScreen() {
     }
 }
 
+private fun matchesQuery(track: Track, q: String): Boolean {
+    if (q.isEmpty()) return true
+    return track.title.lowercase().contains(q) ||
+        track.artist.lowercase().contains(q) ||
+        (track.album?.lowercase()?.contains(q) == true) ||
+        track.path.lowercase().contains(q) ||
+        track.songId.contains(q)
+}
+
 @Composable
 private fun TrackRow(
     track: Track,
     status: TrackSyncStatus?,
+    moveFromPath: String?,
     selected: Boolean,
     enabled: Boolean,
     onToggleSelect: () -> Unit,
@@ -324,7 +397,7 @@ private fun TrackRow(
             }
             Text(
                 text = buildString {
-                    append(track.artist)
+                    append("[${track.songId}] ").append(track.artist)
                     if (!track.album.isNullOrBlank()) append(" · ").append(track.album)
                     val dur = formatDuration(track.durationSeconds)
                     if (dur.isNotEmpty()) append(" · ").append(dur)
@@ -335,9 +408,14 @@ private fun TrackRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (track.folderPath.isNotEmpty()) {
+            val subPath = if (moveFromPath != null) {
+                "${middleEllipsis(moveFromPath, 24)} → ${middleEllipsis(track.path, 24)}"
+            } else {
+                track.folder
+            }
+            if (subPath.isNotEmpty()) {
                 Text(
-                    text = track.folderPath,
+                    text = subPath,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.outline,
                     maxLines = 1,
@@ -346,7 +424,7 @@ private fun TrackRow(
             }
         }
 
-        if (status != TrackSyncStatus.UP_TO_DATE && AppState.folder != null) {
+        if (status == TrackSyncStatus.DOWNLOAD && AppState.folder != null) {
             TextButton(
                 onClick = onDownloadOne,
                 enabled = enabled,
@@ -358,15 +436,131 @@ private fun TrackRow(
 }
 
 @Composable
+private fun RemovalRow(rec: SyncedTrackRecord) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = rec.path.substringAfterLast('/'),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                StatusPill(
+                    text = "Remove",
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            Text(
+                text = "[${rec.songId}] ${rec.path} · ${formatSize(rec.sizeBytes)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlaylistRow(pl: WantedPlaylist, needsWrite: Boolean) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = pl.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                StatusPill(
+                    text = if (needsWrite) "Update" else "✓",
+                    containerColor = if (needsWrite) MaterialTheme.colorScheme.tertiaryContainer
+                                     else MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = if (needsWrite) MaterialTheme.colorScheme.onTertiaryContainer
+                                   else MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+            Text(
+                text = "${pl.file} · ${pl.trackCount} track(s)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RemovedPlaylistRow(pl: SyncedPlaylistRecord) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = pl.file.substringAfterLast('/'),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                StatusPill(
+                    text = "Remove",
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            Text(
+                text = pl.file,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 private fun TrackStatusBadge(status: TrackSyncStatus) {
     when (status) {
-        TrackSyncStatus.MISSING -> StatusPill(
-            text = "Missing",
+        TrackSyncStatus.DOWNLOAD -> StatusPill(
+            text = "Download",
             containerColor = MaterialTheme.colorScheme.errorContainer,
             contentColor = MaterialTheme.colorScheme.onErrorContainer,
         )
-        TrackSyncStatus.CHANGED -> StatusPill(
-            text = "Changed",
+        TrackSyncStatus.MOVE -> StatusPill(
+            text = "Move",
             containerColor = MaterialTheme.colorScheme.tertiaryContainer,
             contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
         )

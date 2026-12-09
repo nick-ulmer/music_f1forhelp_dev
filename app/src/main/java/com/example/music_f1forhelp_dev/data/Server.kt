@@ -76,7 +76,7 @@ object Server {
     }
 
     fun fetchTracks(baseUrl: String, password: String): List<Track> {
-        val body = getText("$baseUrl/tracks", baseUrl, password)
+        val body = getText("$baseUrl/tracks?status=active", baseUrl, password)
         return try {
             Track.listFromJson(body)
         } catch (_: Exception) {
@@ -104,7 +104,7 @@ object Server {
         onProgress: (receivedBytes: Long, totalBytes: Long) -> Boolean,
     ) {
         download(
-            url = "$baseUrl/tracks/${track.id}/download",
+            url = "$baseUrl/tracks/${track.songId}/download",
             baseUrl = baseUrl,
             password = password,
             destination = destination,

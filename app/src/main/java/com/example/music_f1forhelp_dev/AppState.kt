@@ -16,9 +16,16 @@ import com.example.music_f1forhelp_dev.data.LocalFile
 import com.example.music_f1forhelp_dev.data.LocalFolder
 import com.example.music_f1forhelp_dev.data.Prefs
 import com.example.music_f1forhelp_dev.data.Server
+import com.example.music_f1forhelp_dev.data.ServerSnapshot
 import com.example.music_f1forhelp_dev.data.SyncPlan
+import com.example.music_f1forhelp_dev.data.SyncStateStore
+import com.example.music_f1forhelp_dev.data.SyncedPlaylistRecord
+import com.example.music_f1forhelp_dev.data.SyncedTrackRecord
 import com.example.music_f1forhelp_dev.data.Track
+import com.example.music_f1forhelp_dev.data.TrackMove
+import com.example.music_f1forhelp_dev.data.WantedPlaylist
 import com.example.music_f1forhelp_dev.data.formatSize
+import com.example.music_f1forhelp_dev.data.normaliseUrl
 import com.example.music_f1forhelp_dev.data.sha256Hex
 import com.example.music_f1forhelp_dev.sync.SyncService
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +52,7 @@ object AppState {
 
     private lateinit var appContext: Context
     private lateinit var prefs: Prefs
+    private lateinit var syncStore: SyncStateStore
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var runningJob: Job? = null
@@ -71,17 +79,21 @@ object AppState {
     // ---- catalog & local state ----------------------------------------------
     var tracks by mutableStateOf<List<Track>>(emptyList())
         private set
+    var wantedPlaylists by mutableStateOf<List<WantedPlaylist>>(emptyList())
+        private set
     var catalogSource by mutableStateOf<CatalogSource?>(null)
         private set
     var localFiles by mutableStateOf<Map<String, LocalFile>>(emptyMap())
+        private set
+    var recordedTracks by mutableStateOf<Map<String, SyncedTrackRecord>>(emptyMap())
+        private set
+    var recordedPlaylists by mutableStateOf<Map<String, SyncedPlaylistRecord>>(emptyMap())
         private set
     var plan by mutableStateOf<SyncPlan?>(null)
         private set
 
     // ---- selection state ----------------------------------------------------
-    var selectedTrackIds by mutableStateOf<Set<Long>>(emptySet())
-        private set
-    var selectedExtraPaths by mutableStateOf<Set<String>>(emptySet())
+    var selectedSongIds by mutableStateOf<Set<String>>(emptySet())
         private set
 
     // ---- activity & progress ------------------------------------------------
@@ -110,6 +122,8 @@ object AppState {
         if (::appContext.isInitialized) return
         appContext = context.applicationContext
         prefs = Prefs(appContext)
+        syncStore = SyncStateStore(appContext)
+
         serverUrl = prefs.serverUrl
         savedUrls = prefs.savedUrls
         password = prefs.password
@@ -125,8 +139,6 @@ object AppState {
             prefs.folderUri = null
         }
 
-        // Load cached library.db and scan the local folder together on startup so
-        // the initial diff reflects what is actually on the device.
         loadStartupState()
     }
 
@@ -146,24 +158,33 @@ object AppState {
         if ((!cachedDb.exists() || cachedDb.length() == 0L) && currentFolder == null) return
 
         scope.launch {
-            val loadedTracks = if (cachedDb.exists() && cachedDb.length() > 0L) {
+            val snapshot = if (cachedDb.exists() && cachedDb.length() > 0L) {
                 withContext(Dispatchers.IO) {
-                    runCatching { LibraryDbReader.readTracks(cachedDb) }.getOrNull()
+                    runCatching { LibraryDbReader.readSnapshot(cachedDb) }.getOrNull()
                 }
             } else null
 
-            val scannedLocal = if (currentFolder != null) {
+            val localState = if (currentFolder != null) {
                 withContext(Dispatchers.IO) {
-                    runCatching { currentFolder.listAll() }.getOrNull()
+                    runCatching {
+                        syncStore.prepareForFolder(currentFolder)
+                        val files = currentFolder.listAll()
+                        val recTracks = syncStore.loadTracks()
+                        val recPlaylists = syncStore.loadPlaylists()
+                        Triple(files, recTracks, recPlaylists)
+                    }.getOrNull()
                 }
             } else null
 
-            if (loadedTracks != null && tracks.isEmpty()) {
-                tracks = loadedTracks
+            if (snapshot != null && tracks.isEmpty()) {
+                tracks = snapshot.tracks
+                wantedPlaylists = snapshot.playlists
                 catalogSource = CatalogSource.SQLITE_DB
             }
-            if (scannedLocal != null && localFiles.isEmpty()) {
-                localFiles = scannedLocal
+            if (localState != null) {
+                localFiles = localState.first
+                recordedTracks = localState.second
+                recordedPlaylists = localState.third
             }
             recomputePlan()
         }
@@ -173,7 +194,7 @@ object AppState {
     // Settings
     // ------------------------------------------------------------------------
     fun useServerUrl(url: String) {
-        val cleaned = com.example.music_f1forhelp_dev.data.normaliseUrl(url)
+        val cleaned = normaliseUrl(url)
         if (cleaned.isBlank()) {
             postMessage("Server address cannot be blank.")
             return
@@ -215,7 +236,7 @@ object AppState {
     fun useFolder(uri: Uri) {
         prefs.folderUri = uri.toString()
         folder = LocalFolder(appContext, uri)
-        selectedExtraPaths = emptySet()
+        selectedSongIds = emptySet()
         readFolder()
     }
 
@@ -227,56 +248,64 @@ object AppState {
     // ------------------------------------------------------------------------
     // Selection helpers
     // ------------------------------------------------------------------------
-    fun toggleTrackSelection(trackId: Long) {
-        selectedTrackIds = if (trackId in selectedTrackIds) {
-            selectedTrackIds - trackId
+    fun toggleTrackSelection(songId: String) {
+        selectedSongIds = if (songId in selectedSongIds) {
+            selectedSongIds - songId
         } else {
-            selectedTrackIds + trackId
+            selectedSongIds + songId
         }
     }
 
     fun selectAllNeededTracks() {
-        val needed = plan?.toDownload?.map { it.id }?.toSet() ?: emptySet()
-        selectedTrackIds = needed
+        selectedSongIds = plan?.toDownload?.map { it.songId }?.toSet() ?: emptySet()
     }
 
     fun clearTrackSelection() {
-        selectedTrackIds = emptySet()
-    }
-
-    fun toggleExtraSelection(relPath: String) {
-        selectedExtraPaths = if (relPath in selectedExtraPaths) {
-            selectedExtraPaths - relPath
-        } else {
-            selectedExtraPaths + relPath
-        }
-    }
-
-    fun clearExtraSelection() {
-        selectedExtraPaths = emptySet()
+        selectedSongIds = emptySet()
     }
 
     // ------------------------------------------------------------------------
-    // Catalog & Folder actions
+    // Catalog & Folder actions (Refresh = git fetch)
     // ------------------------------------------------------------------------
     fun refreshAll() = runExclusively("Refreshing catalog & folder") {
-        val (loadedTracks, source) = withContext(Dispatchers.IO) {
+        val (snapshot, source) = withContext(Dispatchers.IO) {
             fetchCatalog()
         }
-        tracks = loadedTracks
+        tracks = snapshot.tracks
+        wantedPlaylists = snapshot.playlists
         catalogSource = source
-        selectedTrackIds = emptySet()
+        selectedSongIds = emptySet()
 
         val currentFolder = folder
         if (currentFolder != null) {
-            localFiles = withContext(Dispatchers.IO) { currentFolder.listAll() }
+            val (files, recTracks, recPlaylists) = withContext(Dispatchers.IO) {
+                syncStore.prepareForFolder(currentFolder)
+                Triple(
+                    currentFolder.listAll(),
+                    syncStore.loadTracks(),
+                    syncStore.loadPlaylists(),
+                )
+            }
+            localFiles = files
+            recordedTracks = recTracks
+            recordedPlaylists = recPlaylists
         }
         recomputePlan()
 
         val p = plan
         postMessage(
-            if (p == null) "Loaded ${loadedTracks.size} tracks (${source.label}). Choose a folder to diff."
-            else "${loadedTracks.size} on server (${source.label}) · ${p.missing.size} missing · ${p.changed.size} changed · ${p.extra.size} to remove"
+            if (p == null) {
+                "Loaded ${snapshot.tracks.count { it.inSyncSet }} synced tracks (${source.label}). Choose a folder to diff."
+            } else {
+                val plChanges = p.playlistsToWrite.size + p.playlistsToRemove.size
+                buildString {
+                    append("${p.syncTracks.size} in sync set (${source.label})")
+                    append(" · ${p.toDownload.size} download")
+                    if (p.toMove.isNotEmpty()) append(" · ${p.toMove.size} move")
+                    if (p.toRemoveTracks.isNotEmpty()) append(" · ${p.toRemoveTracks.size} remove")
+                    if (plChanges > 0) append(" · $plChanges playlist(s)")
+                }
+            }
         )
     }
 
@@ -285,14 +314,18 @@ object AppState {
             postMessage("Choose a folder in Settings first.")
             return@runExclusively
         }
-        val scanned = withContext(Dispatchers.IO) { current.listAll() }
+        val (scanned, recTracks, recPlaylists) = withContext(Dispatchers.IO) {
+            syncStore.prepareForFolder(current)
+            Triple(current.listAll(), syncStore.loadTracks(), syncStore.loadPlaylists())
+        }
         localFiles = scanned
-        selectedExtraPaths = emptySet()
+        recordedTracks = recTracks
+        recordedPlaylists = recPlaylists
         recomputePlan()
-        postMessage("${scanned.size} files in ${current.displayPath}.")
+        postMessage("${recTracks.size} synced track(s), ${recPlaylists.size} playlist(s) in ${current.displayPath}.")
     }
 
-    private fun fetchCatalog(): Pair<List<Track>, CatalogSource> {
+    private fun fetchCatalog(): Pair<ServerSnapshot, CatalogSource> {
         if (preferDbCatalog) {
             val dbResult = runCatching {
                 val cachedDb = File(appContext.filesDir, "library.db")
@@ -303,77 +336,222 @@ object AppState {
                 }
                 if (tempDb.exists()) {
                     tempDb.copyTo(cachedDb, overwrite = true)
-                    folder?.writeFile("library.db", tempDb)
                     tempDb.delete()
                 }
-                LibraryDbReader.readTracks(cachedDb) to CatalogSource.SQLITE_DB
+                LibraryDbReader.readSnapshot(cachedDb) to CatalogSource.SQLITE_DB
             }
             if (dbResult.isSuccess) return dbResult.getOrThrow()
         }
         val jsonTracks = Server.fetchTracks(serverUrl, password)
-        return jsonTracks to CatalogSource.JSON_API
+        return ServerSnapshot(tracks = jsonTracks, playlists = emptyList()) to CatalogSource.JSON_API
     }
 
     // ------------------------------------------------------------------------
-    // Syncing tracks (Foreground Service)
+    // Syncing tracks & playlists (Sync = git pull, Foreground Service)
     // ------------------------------------------------------------------------
-    fun syncMissingAndChanged() {
-        val currentPlan = plan
-        val queue = currentPlan?.toDownload ?: emptyList()
-        val extras = currentPlan?.extra ?: emptyList()
-        if (queue.isEmpty() && extras.isEmpty()) {
+    fun syncAll() {
+        val p = plan
+        if (p == null || !p.hasChanges) {
             postMessage("Nothing to sync—everything matches the server.")
             return
         }
-        syncChanges(queue, extras, label = "Syncing music")
+        executeSync(
+            downloads = p.toDownload,
+            moves = p.toMove,
+            removals = p.toRemoveTracks,
+            playlistsWrite = p.playlistsToWrite,
+            playlistsRemove = p.playlistsToRemove,
+            label = "Syncing music",
+        )
     }
 
     fun downloadSelectedTracks() {
-        val selected = tracks.filter { it.id in selectedTrackIds }
+        val selected = tracks.filter { it.songId in selectedSongIds && it.inSyncSet }
         if (selected.isEmpty()) {
             postMessage("Select at least one track first.")
             return
         }
-        syncChanges(selected, emptyList(), label = "Downloading selected")
+        executeSync(
+            downloads = selected,
+            moves = emptyList(),
+            removals = emptyList(),
+            playlistsWrite = emptyList(),
+            playlistsRemove = emptyList(),
+            label = "Downloading selected",
+        )
     }
 
     fun downloadSingleTrack(track: Track) {
-        syncChanges(listOf(track), emptyList(), label = "Downloading track")
+        executeSync(
+            downloads = listOf(track),
+            moves = emptyList(),
+            removals = emptyList(),
+            playlistsWrite = emptyList(),
+            playlistsRemove = emptyList(),
+            label = "Downloading track",
+        )
     }
 
-    private fun syncChanges(
-        queue: List<Track>,
-        extrasToDelete: List<LocalFile>,
+    private fun executeSync(
+        downloads: List<Track>,
+        moves: List<TrackMove>,
+        removals: List<SyncedTrackRecord>,
+        playlistsWrite: List<WantedPlaylist>,
+        playlistsRemove: List<SyncedPlaylistRecord>,
         label: String,
-    ) =
-        runExclusively(label, useForegroundService = true) {
-            val current = folder ?: run {
-                postMessage("Choose a music folder in Settings first.")
-                return@runExclusively
+    ) = runExclusively(label, useForegroundService = true) {
+        val current = folder ?: run {
+            postMessage("Choose a music folder in Settings first.")
+            return@runExclusively
+        }
+
+        val totalSteps = removals.size + moves.size + downloads.size +
+            playlistsWrite.size + playlistsRemove.size
+        progressTotal = totalSteps
+        progressDone = 0
+
+        var downloaded = 0
+        var moved = 0
+        var removed = 0
+        var playlistsUpdated = 0
+        var failed = 0
+        val problems = ArrayList<String>()
+        val emptyDirCandidates = HashSet<String>()
+        var opsSinceFlush = 0
+
+        withContext(Dispatchers.IO) {
+            syncStore.prepareForFolder(current)
+        }
+
+        try {
+            // 1. Remove tracks that left the sync set (owned files only).
+            for (rec in removals) {
+                if (cancelRequested) break
+                progressDetail = "Removing ${rec.path}"
+                updateNotification(label, progressDone, totalSteps, progressDetail)
+                val ok = withContext(Dispatchers.IO) {
+                    val deleted = current.deleteByRelPath(rec.path)
+                    // Drop the record if file was deleted or already missing from disk.
+                    if (deleted || !localFiles.containsKey(rec.path)) {
+                        syncStore.deleteTrack(rec.songId)
+                        rec.path.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }
+                            ?.let(emptyDirCandidates::add)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (ok) {
+                    removed++
+                    opsSinceFlush++
+                } else {
+                    failed++
+                    if (problems.size < 5) problems.add("Remove ${rec.path}: failed")
+                }
+                progressDone++
+                if (opsSinceFlush >= 10) {
+                    withContext(Dispatchers.IO) { syncStore.flushToFolder(current) }
+                    opsSinceFlush = 0
+                }
             }
 
-            val totalSteps = queue.size + extrasToDelete.size
-            progressTotal = totalSteps
-            progressDone = 0
-            var copied = 0
-            var deleted = 0
-            var failed = 0
-            val problems = ArrayList<String>()
+            // 2. Move/rename tracks whose song_id + sha256 match but path changed.
+            //    Order moves safely so a destination occupied by another move runs first or parks via cache.
+            val pendingMoves = ArrayDeque(moves)
+            val stagedCycleMoves = ArrayList<Pair<Track, File>>()
+            var deferredStreak = 0
+            while (pendingMoves.isNotEmpty() && !cancelRequested) {
+                val move = pendingMoves.removeFirst()
+                val blockedByAnotherSource = pendingMoves.any { it.fromPath == move.track.path }
+                if (blockedByAnotherSource && deferredStreak <= pendingMoves.size) {
+                    pendingMoves.addLast(move)
+                    deferredStreak++
+                    continue
+                }
+                deferredStreak = 0
 
+                // Cycle (e.g., A <-> B): park `fromPath` in cache and free it so the cycle resolves cleanly.
+                val stillInCycle = pendingMoves.any { it.fromPath == move.track.path }
+                progressDetail = "Moving ${move.track.display}"
+                updateNotification(label, progressDone, totalSteps, progressDetail)
+
+                try {
+                    withContext(Dispatchers.IO) {
+                        if (stillInCycle) {
+                            val staging = File(appContext.cacheDir, "partials/${move.track.songId}.move")
+                            staging.parentFile?.mkdirs()
+                            val tempLocal = current.listAll()[move.fromPath]
+                                ?: throw IllegalStateException("Missing source file for move")
+                            val tempUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                                current.treeUri, tempLocal.documentId
+                            )
+                            appContext.contentResolver.openInputStream(tempUri)?.use { input ->
+                                staging.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+                            } ?: throw IllegalStateException("Could not read ${move.fromPath}")
+                            current.delete(tempLocal)
+                            stagedCycleMoves.add(move.track to staging)
+                            move.fromPath.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }
+                                ?.let(emptyDirCandidates::add)
+                        } else {
+                            current.moveFile(move.fromPath, move.track.path)
+                            val recordedSha = move.track.sha256
+                                ?: recordedTracks[move.track.songId]?.sha256
+                                ?: ""
+                            val recordedSize = if (move.track.sizeBytes > 0L) move.track.sizeBytes
+                            else recordedTracks[move.track.songId]?.sizeBytes ?: 0L
+                            syncStore.upsertTrack(move.track.songId, move.track.path, recordedSha, recordedSize)
+                            move.fromPath.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }
+                                ?.let(emptyDirCandidates::add)
+                            moved++
+                            opsSinceFlush++
+                        }
+                    }
+                } catch (error: Exception) {
+                    failed++
+                    if (problems.size < 5) {
+                        problems.add("Move ${move.track.display}: ${error.message ?: "failed"}")
+                    }
+                }
+                if (!stillInCycle) progressDone++
+                if (opsSinceFlush >= 10) {
+                    withContext(Dispatchers.IO) { syncStore.flushToFolder(current) }
+                    opsSinceFlush = 0
+                }
+            }
+
+            for ((track, staging) in stagedCycleMoves) {
+                progressDetail = "Moving ${track.display}"
+                updateNotification(label, progressDone, totalSteps, progressDetail)
+                try {
+                    withContext(Dispatchers.IO) {
+                        current.writeFile(track.path, staging)
+                        staging.delete()
+                        val recordedSha = track.sha256
+                            ?: recordedTracks[track.songId]?.sha256
+                            ?: ""
+                        val recordedSize = if (track.sizeBytes > 0L) track.sizeBytes
+                        else recordedTracks[track.songId]?.sizeBytes ?: 0L
+                        syncStore.upsertTrack(track.songId, track.path, recordedSha, recordedSize)
+                    }
+                    moved++
+                    opsSinceFlush++
+                } catch (error: Exception) {
+                    failed++
+                    if (problems.size < 5) {
+                        problems.add("Move ${track.display}: ${error.message ?: "failed"}")
+                    }
+                }
+                progressDone++
+            }
+
+            // 3. Download new or hash-changed tracks.
             val partialDir = File(appContext.cacheDir, "partials").apply { mkdirs() }
-
-            for (track in queue) {
+            for (track in downloads) {
                 if (cancelRequested) break
                 progressDetail = track.display
-                SyncService.startOrUpdate(
-                    appContext,
-                    title = label,
-                    detail = "${progressDone + 1}/$totalSteps · ${track.display}",
-                    done = progressDone,
-                    total = totalSteps,
-                )
+                updateNotification(label, progressDone, totalSteps, progressDetail)
 
-                val partFile = File(partialDir, "${track.id}.part")
+                val partFile = File(partialDir, "${track.songId}.part")
                 try {
                     withContext(Dispatchers.IO) {
                         Server.downloadTrack(
@@ -391,18 +569,34 @@ object AppState {
                             progressDetail = "${track.display} ($sizeInfo)"
                             !cancelRequested
                         }
-                        if (!track.sha256.isNullOrBlank()) {
-                            progressDetail = "Verifying ${track.display}"
-                            val actualHash = sha256Hex(partFile)
-                            if (!actualHash.equals(track.sha256, ignoreCase = true)) {
-                                partFile.delete()
-                                throw IllegalStateException("SHA-256 mismatch")
-                            }
+
+                        if (track.sizeBytes > 0L && partFile.length() != track.sizeBytes) {
+                            partFile.delete()
+                            throw IllegalStateException(
+                                "Size mismatch (${partFile.length()} vs ${track.sizeBytes})"
+                            )
                         }
-                        current.writeFile(track.filePath, partFile)
+
+                        progressDetail = "Verifying ${track.display}"
+                        val actualHash = sha256Hex(partFile)
+                        if (!track.sha256.isNullOrBlank() &&
+                            !actualHash.equals(track.sha256, ignoreCase = true)
+                        ) {
+                            partFile.delete()
+                            throw IllegalStateException("SHA-256 mismatch")
+                        }
+
+                        current.writeFile(track.path, partFile)
+                        syncStore.upsertTrack(
+                            songId = track.songId,
+                            path = track.path,
+                            sha256 = track.sha256 ?: actualHash,
+                            sizeBytes = partFile.length(),
+                        )
                         partFile.delete()
                     }
-                    copied++
+                    downloaded++
+                    opsSinceFlush++
                 } catch (error: Exception) {
                     if (cancelRequested || error.message == "Cancelled.") {
                         partFile.delete()
@@ -414,87 +608,123 @@ object AppState {
                     }
                 }
                 progressDone++
+                if (opsSinceFlush >= 10) {
+                    withContext(Dispatchers.IO) { syncStore.flushToFolder(current) }
+                    opsSinceFlush = 0
+                }
             }
 
-            for (extra in extrasToDelete) {
+            // 4. Remove playlists that are no longer synced.
+            for (pl in playlistsRemove) {
                 if (cancelRequested) break
-                progressDetail = "Removing ${extra.relPath}"
-                SyncService.startOrUpdate(
-                    appContext,
-                    title = label,
-                    detail = "${progressDone + 1}/$totalSteps · Removing ${extra.relPath}",
-                    done = progressDone,
-                    total = totalSteps,
-                )
-                val ok = withContext(Dispatchers.IO) { current.delete(extra) }
-                if (ok) deleted++ else failed++
+                progressDetail = "Removing ${pl.file}"
+                updateNotification(label, progressDone, totalSteps, progressDetail)
+                withContext(Dispatchers.IO) {
+                    val deleted = current.deleteByRelPath(pl.file)
+                    if (deleted || !localFiles.containsKey(pl.file)) {
+                        syncStore.deletePlaylist(pl.file)
+                        pl.file.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }
+                            ?.let(emptyDirCandidates::add)
+                    }
+                }
+                playlistsUpdated++
+                opsSinceFlush++
                 progressDone++
             }
 
-            localFiles = withContext(Dispatchers.IO) { current.listAll() }
-            recomputePlan()
-            selectedTrackIds = emptySet()
-
-            if (!cancelRequested && (copied > 0 || deleted > 0)) {
-                val now = System.currentTimeMillis()
-                prefs.lastSyncMs = now
-                lastSyncMs = now
+            // 5. Write new or updated `.m3u8` playlists.
+            for (pl in playlistsWrite) {
+                if (cancelRequested) break
+                progressDetail = pl.file
+                updateNotification(label, progressDone, totalSteps, progressDetail)
+                try {
+                    withContext(Dispatchers.IO) {
+                        current.writeBytes(pl.file, pl.content.toByteArray(Charsets.UTF_8))
+                        syncStore.upsertPlaylist(pl.file, pl.sha256)
+                    }
+                    playlistsUpdated++
+                    opsSinceFlush++
+                } catch (error: Exception) {
+                    failed++
+                    if (problems.size < 5) {
+                        problems.add("Playlist ${pl.name}: ${error.message ?: "failed"}")
+                    }
+                }
+                progressDone++
             }
 
-            val summary = buildString {
-                if (cancelRequested) {
-                    append("Cancelled ($copied downloaded, $deleted removed)")
-                } else {
-                    val parts = ArrayList<String>()
-                    if (queue.isNotEmpty()) parts.add("$copied/${queue.size} downloaded")
-                    if (extrasToDelete.isNotEmpty()) parts.add("$deleted/${extrasToDelete.size} removed")
-                    append(if (parts.isEmpty()) "In sync" else parts.joinToString(", "))
-                }
-                if (failed > 0) {
-                    append(", $failed failed")
-                    problems.forEach { append("\n  • ").append(it) }
+            // 6. Prune empty subfolders created/left behind after moves & deletes.
+            if (emptyDirCandidates.isNotEmpty() && !cancelRequested) {
+                progressDetail = "Cleaning empty folders"
+                withContext(Dispatchers.IO) {
+                    current.pruneEmptyDirectories(emptyDirCandidates)
                 }
             }
-            postMessage(summary)
+        } finally {
+            withContext(Dispatchers.IO) {
+                runCatching { syncStore.flushToFolder(current) }
+            }
         }
 
-    // ------------------------------------------------------------------------
-    // Local folder utilities
-    // ------------------------------------------------------------------------
-    fun deleteSelectedExtras() = runExclusively("Removing extra files") {
-        val current = folder ?: return@runExclusively
-        val extras = plan?.extra?.filter { it.relPath in selectedExtraPaths } ?: emptyList()
-        if (extras.isEmpty()) {
-            postMessage("No extra files selected.")
-            return@runExclusively
+        val (files, recTracks, recPlaylists) = withContext(Dispatchers.IO) {
+            Triple(current.listAll(), syncStore.loadTracks(), syncStore.loadPlaylists())
         }
-
-        progressTotal = extras.size
-        progressDone = 0
-        var deleted = 0
-
-        for (file in extras) {
-            if (cancelRequested) break
-            progressDetail = file.relPath
-            val ok = withContext(Dispatchers.IO) { current.delete(file) }
-            if (ok) deleted++
-            progressDone++
-        }
-
-        localFiles = withContext(Dispatchers.IO) { current.listAll() }
-        selectedExtraPaths = emptySet()
+        localFiles = files
+        recordedTracks = recTracks
+        recordedPlaylists = recPlaylists
         recomputePlan()
-        postMessage("Removed $deleted of ${extras.size} extra file(s).")
+        selectedSongIds = emptySet()
+
+        if (!cancelRequested && (downloaded > 0 || moved > 0 || removed > 0 || playlistsUpdated > 0)) {
+            val now = System.currentTimeMillis()
+            prefs.lastSyncMs = now
+            lastSyncMs = now
+        }
+
+        val summary = buildString {
+            if (cancelRequested) {
+                append("Cancelled ($downloaded downloaded, $moved moved, $removed removed)")
+            } else {
+                val parts = ArrayList<String>()
+                if (downloads.isNotEmpty()) parts.add("$downloaded/${downloads.size} downloaded")
+                if (moves.isNotEmpty()) parts.add("$moved/${moves.size} moved")
+                if (removals.isNotEmpty()) parts.add("$removed/${removals.size} removed")
+                if (playlistsWrite.isNotEmpty() || playlistsRemove.isNotEmpty()) {
+                    parts.add("$playlistsUpdated playlist(s) updated")
+                }
+                append(if (parts.isEmpty()) "In sync" else parts.joinToString(", "))
+            }
+            if (failed > 0) {
+                append(", $failed failed")
+                problems.forEach { append("\n  • ").append(it) }
+            }
+        }
+        postMessage(summary)
     }
 
+    private fun updateNotification(label: String, done: Int, total: Int, detail: String) {
+        SyncService.startOrUpdate(
+            appContext,
+            title = label,
+            detail = "${done + 1}/$total · $detail",
+            done = done,
+            total = total,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Local audit utility
+    // ------------------------------------------------------------------------
     fun verifyAll() = runExclusively("Verifying SHA-256", useForegroundService = true) {
         val current = folder ?: run {
             postMessage("Choose a folder in Settings first.")
             return@runExclusively
         }
-        val checkable = tracks.filter { !it.sha256.isNullOrBlank() && localFiles.containsKey(it.filePath) }
+        val checkable = recordedTracks.values.filter {
+            it.sha256.isNotBlank() && localFiles.containsKey(it.path)
+        }
         if (checkable.isEmpty()) {
-            postMessage("Nothing to verify. Refresh catalog & scan the folder first.")
+            postMessage("Nothing to verify yet. Sync some tracks first.")
             return@runExclusively
         }
 
@@ -503,23 +733,17 @@ object AppState {
         var matched = 0
         val mismatched = ArrayList<String>()
 
-        for (track in checkable) {
+        for (rec in checkable) {
             if (cancelRequested) break
-            progressDetail = track.display
-            SyncService.startOrUpdate(
-                appContext,
-                title = "Verifying SHA-256",
-                detail = "${progressDone + 1}/${checkable.size} · ${track.display}",
-                done = progressDone,
-                total = checkable.size,
-            )
-            val local = localFiles[track.filePath]
+            progressDetail = rec.path
+            updateNotification("Verifying SHA-256", progressDone, checkable.size, rec.path)
+            val local = localFiles[rec.path]
             if (local != null) {
                 val digest = withContext(Dispatchers.IO) { current.sha256(local) }
-                if (digest != null && digest.equals(track.sha256, ignoreCase = true)) {
+                if (digest != null && digest.equals(rec.sha256, ignoreCase = true)) {
                     matched++
                 } else if (mismatched.size < 20) {
-                    mismatched.add(track.filePath)
+                    mismatched.add(rec.path)
                 }
             }
             progressDone++
@@ -601,8 +825,17 @@ object AppState {
     // Plumbing
     // ------------------------------------------------------------------------
     private fun recomputePlan() {
-        plan = if (tracks.isEmpty() && localFiles.isEmpty()) null
-        else SyncPlan.build(tracks, localFiles)
+        plan = if (tracks.isEmpty() && wantedPlaylists.isEmpty() && recordedTracks.isEmpty() && recordedPlaylists.isEmpty()) {
+            null
+        } else {
+            SyncPlan.build(
+                serverTracks = tracks,
+                wantedPlaylists = wantedPlaylists,
+                recordedTracks = recordedTracks,
+                recordedPlaylists = recordedPlaylists,
+                localFiles = localFiles,
+            )
+        }
     }
 
     private fun runExclusively(

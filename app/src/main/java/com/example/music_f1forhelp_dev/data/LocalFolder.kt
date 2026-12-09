@@ -53,6 +53,11 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
                         val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
 
                         if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            // Keep `_sync` internal to sync metadata so it never appears as music.
+                            if (relPath == SYNC_DIR) {
+                                directoryCache[relPath] = documentId
+                                continue
+                            }
                             directoryCache[relPath] = documentId
                             pending.add(documentId to relPath)
                         } else {
@@ -65,6 +70,27 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
             }
         }
         return found
+    }
+
+    fun readSyncDb(destination: File): Boolean {
+        val syncDirId = findChild(rootDocumentId, SYNC_DIR, directoriesOnly = true) ?: return false
+        val dbDocId = findChild(syncDirId, SYNC_DB_NAME, directoriesOnly = false) ?: return false
+        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, dbDocId)
+        return try {
+            destination.parentFile?.mkdirs()
+            resolver.openInputStream(uri)?.use { input ->
+                destination.outputStream().use { output ->
+                    input.copyTo(output, 64 * 1024)
+                }
+            } ?: return false
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun writeSyncDb(source: File) {
+        writeFile("$SYNC_DIR/$SYNC_DB_NAME", source)
     }
 
     fun sha256(file: LocalFile): String? {
@@ -85,23 +111,20 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
         }
     }
 
-    fun copyOut(file: LocalFile, destination: File): Boolean {
-        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, file.documentId)
-        return try {
-            destination.parentFile?.mkdirs()
-            resolver.openInputStream(uri)?.use { input ->
-                destination.outputStream().use { output ->
-                    input.copyTo(output, 64 * 1024)
-                }
-            } ?: return false
-            true
-        } catch (_: Exception) {
-            false
+    fun writeFile(relPath: String, source: File) {
+        writeStream(relPath) { output ->
+            source.inputStream().use { it.copyTo(output, 64 * 1024) }
         }
     }
 
-    fun writeFile(relPath: String, source: File) {
-        val cleaned = relPath.trim('/').replace('\\', '/')
+    fun writeBytes(relPath: String, bytes: ByteArray) {
+        writeStream(relPath) { output ->
+            output.write(bytes)
+        }
+    }
+
+    private fun writeStream(relPath: String, writer: (java.io.OutputStream) -> Unit) {
+        val cleaned = cleanRelPath(relPath)
         val slash = cleaned.lastIndexOf('/')
         val directoryPath = if (slash < 0) "" else cleaned.substring(0, slash)
         val fileName = if (slash < 0) cleaned else cleaned.substring(slash + 1)
@@ -112,10 +135,7 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
 
         deleteChildIfPresent(parentId, fileName)
 
-        val mimeType = MimeTypeMap.getSingleton()
-            .getMimeTypeFromExtension(fileName.substringAfterLast('.', "").lowercase())
-            ?: "application/octet-stream"
-
+        val mimeType = mimeTypeFor(fileName)
         val newUri = DocumentsContract.createDocument(resolver, parentUri, mimeType, fileName)
             ?: throw IOException("Could not create $fileName in the chosen folder.")
 
@@ -123,8 +143,86 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
 
         resolver.openOutputStream(newUri, "wt").use { output ->
             if (output == null) throw IOException("Could not write $fileName.")
-            source.inputStream().use { it.copyTo(output, 64 * 1024) }
+            writer(output)
         }
+    }
+
+    /**
+     * Moves/renames an existing file inside the chosen SAF folder without
+     * re-downloading it. Falls back to copy+delete if the SAF provider rejects
+     * `moveDocument`.
+     */
+    fun moveFile(fromRelPath: String, toRelPath: String) {
+        val srcCleaned = cleanRelPath(fromRelPath)
+        val dstCleaned = cleanRelPath(toRelPath)
+        if (srcCleaned == dstCleaned) return
+
+        val srcDirPath = srcCleaned.substringBeforeLast('/', "")
+        val srcName = srcCleaned.substringAfterLast('/')
+        val dstDirPath = dstCleaned.substringBeforeLast('/', "")
+        val dstName = dstCleaned.substringAfterLast('/')
+        if (srcName.isBlank() || dstName.isBlank()) {
+            throw IOException("Invalid move path: $fromRelPath -> $toRelPath")
+        }
+
+        val srcParentId = findExistingDirectory(srcDirPath)
+            ?: throw IOException("Source folder missing for $fromRelPath")
+        val srcDocId = findChild(srcParentId, srcName, directoriesOnly = false)
+            ?: throw IOException("Source file missing: $fromRelPath")
+
+        val srcParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, srcParentId)
+        val srcUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, srcDocId)
+
+        val dstParentId = ensureDirectory(dstDirPath)
+        val dstParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, dstParentId)
+
+        deleteChildIfPresent(dstParentId, dstName)
+
+        if (srcParentId == dstParentId) {
+            val renamed = try {
+                DocumentsContract.renameDocument(resolver, srcUri, dstName)
+            } catch (_: Exception) {
+                null
+            }
+            if (renamed != null) {
+                correctNameIfChanged(renamed, dstName)
+                return
+            }
+        } else {
+            val moved = try {
+                DocumentsContract.moveDocument(resolver, srcUri, srcParentUri, dstParentUri)
+            } catch (_: Exception) {
+                null
+            }
+            if (moved != null) {
+                if (srcName != dstName) {
+                    val renamed = try {
+                        DocumentsContract.renameDocument(resolver, moved, dstName)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    correctNameIfChanged(renamed ?: moved, dstName)
+                } else {
+                    correctNameIfChanged(moved, dstName)
+                }
+                return
+            }
+        }
+
+        // Fallback: copy stream via SAF then delete old document.
+        val newUri = DocumentsContract.createDocument(
+            resolver, dstParentUri, mimeTypeFor(dstName), dstName
+        ) ?: throw IOException("Could not create $dstName during move.")
+        correctNameIfChanged(newUri, dstName)
+
+        resolver.openInputStream(srcUri).use { input ->
+            if (input == null) throw IOException("Could not read $fromRelPath during move.")
+            resolver.openOutputStream(newUri, "wt").use { output ->
+                if (output == null) throw IOException("Could not write $toRelPath during move.")
+                input.copyTo(output, 64 * 1024)
+            }
+        }
+        DocumentsContract.deleteDocument(resolver, srcUri)
     }
 
     fun delete(file: LocalFile): Boolean =
@@ -135,6 +233,89 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
         } catch (_: Exception) {
             false
         }
+
+    fun deleteByRelPath(relPath: String): Boolean {
+        val cleaned = cleanRelPath(relPath)
+        val dirPath = cleaned.substringBeforeLast('/', "")
+        val fileName = cleaned.substringAfterLast('/')
+        val parentId = findExistingDirectory(dirPath) ?: return true
+        val docId = findChild(parentId, fileName, directoriesOnly = false) ?: return true
+        return try {
+            DocumentsContract.deleteDocument(
+                resolver, DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Removes empty subdirectories starting from the deepest candidate paths
+     * upward. Never removes the root folder or `_sync`.
+     */
+    fun pruneEmptyDirectories(candidateRelDirs: Collection<String>) {
+        val allDirs = HashSet<String>()
+        for (raw in candidateRelDirs) {
+            var current = raw.trim('/').replace('\\', '/')
+            while (current.isNotEmpty()) {
+                if (current != SYNC_DIR && !current.startsWith("$SYNC_DIR/")) {
+                    allDirs.add(current)
+                }
+                current = current.substringBeforeLast('/', "")
+            }
+        }
+
+        val deepestFirst = allDirs.sortedByDescending { it.count { ch -> ch == '/' } }
+        for (dirPath in deepestFirst) {
+            val dirId = findExistingDirectory(dirPath) ?: continue
+            if (isDirectoryEmpty(dirId)) {
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, dirId)
+                val deleted = try {
+                    DocumentsContract.deleteDocument(resolver, uri)
+                } catch (_: Exception) {
+                    false
+                }
+                if (deleted) {
+                    directoryCache.remove(dirPath)
+                }
+            }
+        }
+    }
+
+    private fun isDirectoryEmpty(dirId: String): Boolean {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+        resolver.query(
+            childrenUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            return !cursor.moveToFirst()
+        }
+        return false
+    }
+
+    private fun findExistingDirectory(relDirPath: String): String? {
+        if (relDirPath.isEmpty()) return rootDocumentId
+        directoryCache[relDirPath]?.let { return it }
+
+        var parentId = rootDocumentId
+        var walked = ""
+        for (part in relDirPath.split('/')) {
+            if (part.isBlank()) continue
+            walked = if (walked.isEmpty()) part else "$walked/$part"
+            val cached = directoryCache[walked]
+            if (cached != null) {
+                parentId = cached
+                continue
+            }
+            val found = findChild(parentId, part, directoriesOnly = true) ?: return null
+            directoryCache[walked] = found
+            parentId = found
+        }
+        return parentId
+    }
 
     private fun ensureDirectory(relDirPath: String): String {
         if (relDirPath.isEmpty()) return rootDocumentId
@@ -188,7 +369,7 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
                 resolver, DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
             )
         } catch (_: Exception) {
-            // Best-effort delete before create.
+            // Best-effort delete before create/move.
         }
     }
 
@@ -213,7 +394,23 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
         }
     }
 
+    private fun cleanRelPath(relPath: String): String =
+        relPath.trim('/').replace('\\', '/')
+
+    private fun mimeTypeFor(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return if (ext == "m3u8") {
+            "audio/x-mpegurl"
+        } else {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
+        }
+    }
+
     companion object {
+        const val SYNC_DIR = "_sync"
+        const val SYNC_DB_NAME = "library.db"
+
         fun fromSaved(context: Context, saved: String?): LocalFolder? {
             if (saved.isNullOrBlank()) return null
             val uri = try { Uri.parse(saved) } catch (_: Exception) { return null }

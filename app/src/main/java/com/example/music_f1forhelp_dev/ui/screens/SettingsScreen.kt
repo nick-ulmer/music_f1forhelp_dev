@@ -194,7 +194,7 @@ fun SettingsScreen(onPickFolder: () -> Unit) {
                         }
                         OutlinedButton(
                             onClick = { AppState.verifyAll() },
-                            enabled = !AppState.busy && AppState.folder != null && AppState.tracks.isNotEmpty(),
+                            enabled = !AppState.busy && AppState.folder != null && AppState.recordedTracks.isNotEmpty(),
                         ) {
                             Text("Audit SHA-256")
                         }
