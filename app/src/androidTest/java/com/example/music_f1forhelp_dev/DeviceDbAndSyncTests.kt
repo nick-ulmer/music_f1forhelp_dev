@@ -5,7 +5,9 @@ import android.database.sqlite.SQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.music_f1forhelp_dev.data.LibraryDbReader
+import com.example.music_f1forhelp_dev.data.LibraryProfile
 import com.example.music_f1forhelp_dev.data.LocalFile
+import com.example.music_f1forhelp_dev.data.Prefs
 import com.example.music_f1forhelp_dev.data.SyncPlan
 import com.example.music_f1forhelp_dev.data.SyncStateStore
 import com.example.music_f1forhelp_dev.data.TrackSyncStatus
@@ -209,6 +211,55 @@ class DeviceDbAndSyncTests {
             assertTrue(store.loadPlaylists().isEmpty())
         } finally {
             isolatedFilesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun prefsMigratesLegacySettingsAndPersistsLibraries() {
+        val baseContext = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefsName = "test_prefs_migration"
+        baseContext.deleteSharedPreferences(prefsName)
+
+        try {
+            // Test in an isolated ContextWrapper pointing getSharedPreferences to prefsName
+            val isolatedContext = object : ContextWrapper(baseContext) {
+                override fun getSharedPreferences(name: String?, mode: Int) =
+                    baseContext.getSharedPreferences(prefsName, mode)
+            }
+            val legacy = baseContext.getSharedPreferences(prefsName, android.content.Context.MODE_PRIVATE)
+            legacy.edit()
+                .putString("server_url", "https://music.f1forhelp.dev")
+                .putString("password", "secret123")
+                .putString("folder_uri", "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FProd")
+                .putLong("last_sync_ms", 123456L)
+                .apply()
+
+            val prefs = Prefs(isolatedContext)
+            val libs = prefs.libraries
+            assertEquals(1, libs.size)
+            assertEquals("Prod", libs[0].name)
+            assertEquals("Music/Prod", libs[0].folderPath)
+            assertEquals("https://music.f1forhelp.dev", libs[0].serverUrl)
+            assertEquals("secret123", libs[0].password)
+            assertEquals(123456L, libs[0].lastSyncMs)
+
+            val second = LibraryProfile(
+                id = "dev",
+                name = "TestMusic",
+                serverUrl = "http://192.168.1.5:8001",
+                password = "pw2",
+                folderUri = "content://com.android.externalstorage.documents/tree/primary%3ATestMusic",
+                folderPath = "TestMusic",
+            )
+            prefs.libraries = libs + second
+            prefs.activeLibraryId = "dev"
+
+            val reloaded = Prefs(isolatedContext)
+            assertEquals(2, reloaded.libraries.size)
+            assertEquals("dev", reloaded.activeLibraryId)
+            assertEquals("TestMusic", reloaded.libraries[1].name)
+        } finally {
+            baseContext.deleteSharedPreferences(prefsName)
         }
     }
 }

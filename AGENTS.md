@@ -13,9 +13,12 @@ This repo is the Android client (`com.example.music_f1forhelp_dev`, `minSdk 26`,
 
 - **Zero third-party dependencies:** Use only Android SDK + standard library + existing Compose BOM (`HttpURLConnection`, `CookieManager`, `org.json`, `SQLiteDatabase`, `DocumentsContract`, `FileProvider`). Do not add Retrofit, OkHttp, Room, Hilt, or external icon packs unless asked.
 - **Storage Access Framework (SAF) only:** No `READ_EXTERNAL_STORAGE` / `MANAGE_EXTERNAL_STORAGE`. The user picks one folder once via `OpenDocumentTree` with persistable URI permission (`data/LocalFolder.kt`).
-- **Sync mirrors the server for owned files (`_sync/library.db`, no smart adoption):**
+- **Sync mirrors the server for owned files (`library.db` + `_sync/library.db`, no smart adoption):**
+  - The server's `library.db` snapshot is saved at the root of the chosen SAF music folder (alongside a fast per-library staging copy in `filesDir/library_<id>.db`) so the database stays with the music.
   - `_sync/library.db` inside the chosen phone folder tracks every track (`song_id`, `path`, `sha256`, `size_bytes`, `synced_at`) and playlist (`file`, `sha256`, `synced_at`) placed by the app.
   - Pre-existing unowned files at a matching path are **not** adopted; Sync downloads into place cleanly and **only** removes files recorded in `_sync/library.db` when they leave the sync set.
+- **Consolidated Libraries (`data/Prefs.kt` -> `LibraryProfile`):**
+  - Each Library bundles `(name, serverUrl, password, folderUri, folderPath, lastSyncMs)`, named automatically from the chosen SAF folder's leaf name (or URL host if no folder is picked yet). Switching the active library clears the HTTP session cookie, switches the SAF folder + DB, and logs in + refreshes.
 - **Edge-to-edge & dark mode:** `MainActivity.kt` calls `enableEdgeToEdge()` and wraps `AppRoot()` in a full-screen `Surface(color = MaterialTheme.colorScheme.background)` outside `WindowInsets.safeDrawing` so system bars match the theme in light and dark mode.
 - **Workspace & build preference:** Keep agent commands sandboxed; builds and USB phone runs are triggered from Android Studio.
 
@@ -27,8 +30,8 @@ This repo is the Android client (`com.example.music_f1forhelp_dev`, `minSdk 26`,
   - Same `song_id`, same `sha256`, different `path` → `Move` locally via SAF (`LocalFolder.moveFile`, no re-download).
   - New `song_id`, missing on disk, or different `sha256` → `Download` (`GET /tracks/{song_id}/download` with HTTP `Range` resume and cache SHA-256 verification).
   - Recorded `song_id` / playlist no longer in the sync set → `Remove` owned file from disk and `_sync/library.db`, then prune empty subfolders.
-- **Startup (`AppState.loadStartupState`):** Loads cached `filesDir/library.db`, restores `_sync/library.db` (`SyncStateStore`), and scans the SAF folder (`LocalFolder.listAll()`) together before computing `SyncPlan`.
-- **Refresh (`AppState.refreshAll`):** Downloads `library.db` via `GET /database` (falling back to `GET /tracks?status=active`), prepares `_sync/library.db`, and rescans the SAF folder without modifying files.
+- **Startup (`AppState.loadLibraryState`):** Loads cached `filesDir/library_<id>.db` (restoring from SAF root `library.db` if absent), restores `_sync/library.db` (`SyncStateStore`), scans the SAF folder (`LocalFolder.listAll()`), computes `SyncPlan`, and automatically runs `Refresh`.
+- **Refresh (`AppState.refreshAll`):** Downloads `library.db` via `GET /database` into `filesDir/library_<id>.db` and writes `library.db` into the SAF folder root (falling back to `GET /tracks?status=active`), prepares `_sync/library.db`, and rescans the SAF folder without modifying audio files.
 - **Sync (`AppState.syncAll`):** Runs inside `SyncService` (`dataSync` foreground service with Cancel action) executing removals, cycle-safe moves, downloads, playlist writes (`_PLAYLISTS/`), `_sync/library.db` flush, and empty-directory pruning.
 
 ## Repository Map

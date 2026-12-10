@@ -51,7 +51,7 @@ object Server {
                 code in 300..399 -> null
                 code == 200 -> null
                 code == 404 -> "No login page at $baseUrl - is that the right address?"
-                else -> "The server answered $code when logging in."
+                else -> "$baseUrl answered $code when logging in."
             }
         } catch (error: Exception) {
             describe(error, baseUrl)
@@ -178,7 +178,7 @@ object Server {
                 throw ServerException(failure)
             }
             if (code != 200) {
-                throw ServerException("The server answered $code for ${URL(url).path}.")
+                throw ServerException("$baseUrl answered $code for ${URL(url).path}.")
             }
             return bodyStream(connection).use { it.readBytes().toString(Charsets.UTF_8) }
         } catch (error: Exception) {
@@ -237,7 +237,7 @@ object Server {
             }
 
             if (code != 200 && code != 206) {
-                throw ServerException("The server answered $code for ${URL(url).path}.")
+                throw ServerException("$baseUrl answered $code for ${URL(url).path}.")
             }
 
             val append = (code == 206 && resumeOffset > 0L)

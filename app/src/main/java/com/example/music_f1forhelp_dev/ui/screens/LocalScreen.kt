@@ -118,12 +118,25 @@ fun LocalScreen() {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = folder?.displayPath?.let { "On Device · $it" } ?: "On Device · No folder chosen",
+                        text = if (folder != null) {
+                            "On Device · ${AppState.activeLibrary.name}"
+                        } else {
+                            "On Device · No folder chosen"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (AppState.activeLibrary.folderPath.isNotBlank()) {
+                        Text(
+                            text = AppState.activeLibrary.folderPath,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = if (folder == null) {

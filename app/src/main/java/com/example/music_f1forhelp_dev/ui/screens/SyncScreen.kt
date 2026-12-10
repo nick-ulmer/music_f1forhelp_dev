@@ -45,6 +45,8 @@ import com.example.music_f1forhelp_dev.data.formatSize
 import com.example.music_f1forhelp_dev.ui.components.SectionHeader
 import com.example.music_f1forhelp_dev.ui.components.StatusPill
 import com.example.music_f1forhelp_dev.ui.components.middleEllipsis
+import java.text.DateFormat
+import java.util.Date
 
 private enum class SyncFilter(val label: String) {
     ALL("All"),
@@ -125,15 +127,29 @@ fun SyncScreen() {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = middleEllipsis(AppState.serverUrl, 34),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = AppState.activeLibrary.name,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val subtitle = buildString {
+                                if (AppState.activeLibrary.folderPath.isNotBlank()) {
+                                    append(AppState.activeLibrary.folderPath).append(" · ")
+                                }
+                                append(middleEllipsis(AppState.serverUrl, 32))
+                            }
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         AppState.catalogSource?.let { source ->
                             StatusPill(
                                 text = source.label,
@@ -194,6 +210,17 @@ fun SyncScreen() {
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (AppState.lastSyncMs > 0L) {
+                                val formatted = remember(AppState.lastSyncMs) {
+                                    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                                        .format(Date(AppState.lastSyncMs))
+                                }
+                                Text(
+                                    text = "Last synced: $formatted",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.outline,
+                                )
+                            }
                         }
                     }
 

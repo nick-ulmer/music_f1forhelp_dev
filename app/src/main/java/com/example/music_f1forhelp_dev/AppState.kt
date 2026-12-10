@@ -2,9 +2,9 @@ package com.example.music_f1forhelp_dev
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.music_f1forhelp_dev.data.AppUpdater
@@ -12,6 +12,7 @@ import com.example.music_f1forhelp_dev.data.AppVersionInfo
 import com.example.music_f1forhelp_dev.data.CatalogSource
 import com.example.music_f1forhelp_dev.data.InstalledAppVersion
 import com.example.music_f1forhelp_dev.data.LibraryDbReader
+import com.example.music_f1forhelp_dev.data.LibraryProfile
 import com.example.music_f1forhelp_dev.data.LocalFile
 import com.example.music_f1forhelp_dev.data.LocalFolder
 import com.example.music_f1forhelp_dev.data.Prefs
@@ -24,6 +25,7 @@ import com.example.music_f1forhelp_dev.data.SyncedTrackRecord
 import com.example.music_f1forhelp_dev.data.Track
 import com.example.music_f1forhelp_dev.data.TrackMove
 import com.example.music_f1forhelp_dev.data.WantedPlaylist
+import com.example.music_f1forhelp_dev.data.folderNameFromPath
 import com.example.music_f1forhelp_dev.data.formatSize
 import com.example.music_f1forhelp_dev.data.normaliseUrl
 import com.example.music_f1forhelp_dev.data.sha256Hex
@@ -38,6 +40,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 sealed interface UpdateStatus {
     data object Idle : UpdateStatus
@@ -50,6 +53,8 @@ sealed interface UpdateStatus {
 
 object AppState {
 
+    const val NEW_LIBRARY_DRAFT_ID = "__new_library__"
+
     private lateinit var appContext: Context
     private lateinit var prefs: Prefs
     private lateinit var syncStore: SyncStateStore
@@ -60,12 +65,10 @@ object AppState {
     @Volatile
     private var cancelRequested = false
 
-    // ---- settings -----------------------------------------------------------
-    var serverUrl by mutableStateOf(Prefs.DEFAULT_SERVER_URL)
+    // ---- libraries & settings -----------------------------------------------
+    var libraries by mutableStateOf<List<LibraryProfile>>(emptyList())
         private set
-    var savedUrls by mutableStateOf(Prefs.DEFAULT_URLS)
-        private set
-    var password by mutableStateOf("")
+    var activeLibraryId by mutableStateOf("default")
         private set
     var folder by mutableStateOf<LocalFolder?>(null)
         private set
@@ -73,8 +76,29 @@ object AppState {
         private set
     var useRangeResume by mutableStateOf(true)
         private set
-    var lastSyncMs by mutableLongStateOf(0L)
+
+    // Draft state for adding a new library via the folder picker.
+    var pendingFolderTargetId by mutableStateOf<String?>(null)
+    var draftNewLibraryFolderUri by mutableStateOf<String?>(null)
         private set
+    var draftNewLibraryFolderPath by mutableStateOf("")
+        private set
+
+    val activeLibrary: LibraryProfile
+        get() = libraries.firstOrNull { it.id == activeLibraryId }
+            ?: libraries.firstOrNull()
+            ?: LibraryProfile(
+                id = "default",
+                name = "music.f1forhelp.dev",
+                serverUrl = Prefs.DEFAULT_SERVER_URL,
+                password = "",
+                folderUri = null,
+                folderPath = "",
+            )
+
+    val serverUrl: String get() = activeLibrary.serverUrl
+    val password: String get() = activeLibrary.password
+    val lastSyncMs: Long get() = activeLibrary.lastSyncMs
 
     // ---- catalog & local state ----------------------------------------------
     var tracks by mutableStateOf<List<Track>>(emptyList())
@@ -124,22 +148,37 @@ object AppState {
         prefs = Prefs(appContext)
         syncStore = SyncStateStore(appContext)
 
-        serverUrl = prefs.serverUrl
-        savedUrls = prefs.savedUrls
-        password = prefs.password
+        libraries = prefs.libraries
+        activeLibraryId = prefs.activeLibraryId
         preferDbCatalog = prefs.preferDbCatalog
         useRangeResume = prefs.useRangeResume
-        lastSyncMs = prefs.lastSyncMs
         installedVersion = AppUpdater.getInstalledVersion(appContext)
         updateStatus = UpdateStatus.Idle
 
-        folder = LocalFolder.fromSaved(appContext, prefs.folderUri)
-        if (folder == null && prefs.folderUri != null) {
-            postMessage("Folder access was revoked—please choose your music folder again.")
-            prefs.folderUri = null
-        }
+        attachFolderForActiveLibrary(showRevokedNotice = true)
+        loadLibraryState(autoRefreshIfConfigured = true, silentRefresh = true)
+    }
 
-        loadStartupState()
+    private fun attachFolderForActiveLibrary(showRevokedNotice: Boolean) {
+        val current = activeLibrary
+        val attached = LocalFolder.fromSaved(appContext, current.folderUri)
+        if (attached == null && current.folderUri != null) {
+            if (showRevokedNotice) {
+                postMessage("Folder access for ${current.name} was revoked—please choose its folder again.")
+            }
+            updateLibraryRecord(current.id) {
+                it.copy(folderUri = null)
+            }
+        } else if (attached != null && current.folderPath.isBlank()) {
+            val path = attached.displayPath
+            updateLibraryRecord(current.id) {
+                it.copy(
+                    folderPath = path,
+                    name = folderNameFromPath(path, it.serverUrl),
+                )
+            }
+        }
+        folder = attached
     }
 
     fun consumeMessage() {
@@ -154,16 +193,23 @@ object AppState {
         activityLog = (listOf("[$stamp] $text") + activityLog).take(40)
     }
 
-    private fun loadStartupState() {
-        val cachedDb = File(appContext.filesDir, "library.db")
+    private fun catalogDbFileFor(libraryId: String): File =
+        File(appContext.filesDir, "library_$libraryId.db")
+
+    private fun loadLibraryState(autoRefreshIfConfigured: Boolean, silentRefresh: Boolean) {
+        val lib = activeLibrary
+        val cachedDb = catalogDbFileFor(lib.id)
         val currentFolder = folder
 
         scope.launch {
-            val snapshot = if (cachedDb.exists() && cachedDb.length() > 0L) {
-                withContext(Dispatchers.IO) {
-                    runCatching { LibraryDbReader.readSnapshot(cachedDb) }.getOrNull()
+            val snapshot = withContext(Dispatchers.IO) {
+                if ((!cachedDb.exists() || cachedDb.length() == 0L) && currentFolder != null) {
+                    runCatching { currentFolder.readCatalogDb(cachedDb) }
                 }
-            } else null
+                if (cachedDb.exists() && cachedDb.length() > 0L) {
+                    runCatching { LibraryDbReader.readSnapshot(cachedDb) }.getOrNull()
+                } else null
+            }
 
             val localState = if (currentFolder != null) {
                 withContext(Dispatchers.IO) {
@@ -177,7 +223,10 @@ object AppState {
                 }
             } else null
 
-            if (snapshot != null && tracks.isEmpty()) {
+            // Guard in case the user switched libraries while IO was running.
+            if (activeLibraryId != lib.id) return@launch
+
+            if (snapshot != null) {
                 tracks = snapshot.tracks
                 wantedPlaylists = snapshot.playlists
                 catalogSource = CatalogSource.SQLITE_DB
@@ -189,45 +238,172 @@ object AppState {
             }
             recomputePlan()
 
-            if (password.isNotBlank() && !busy) {
-                refreshAll(silentOnSuccess = true)
+            if (autoRefreshIfConfigured && !busy) {
+                if (lib.password.isNotBlank()) {
+                    refreshAll(silentOnSuccess = silentRefresh)
+                } else if (!silentRefresh) {
+                    postMessage("Switched to ${lib.name}. Enter password to connect.")
+                }
             }
         }
     }
 
     // ------------------------------------------------------------------------
-    // Settings
+    // Library management
     // ------------------------------------------------------------------------
-    fun useServerUrl(url: String) {
-        val cleaned = normaliseUrl(url)
-        if (cleaned.isBlank()) {
+    fun selectLibrary(libraryId: String) {
+        if (busy || libraryId == activeLibraryId) return
+        if (libraries.none { it.id == libraryId }) return
+
+        prefs.activeLibraryId = libraryId
+        activeLibraryId = libraryId
+        Server.clearSession()
+
+        tracks = emptyList()
+        wantedPlaylists = emptyList()
+        catalogSource = null
+        localFiles = emptyMap()
+        recordedTracks = emptyMap()
+        recordedPlaylists = emptyMap()
+        plan = null
+        selectedSongIds = emptySet()
+
+        attachFolderForActiveLibrary(showRevokedNotice = true)
+        loadLibraryState(autoRefreshIfConfigured = true, silentRefresh = false)
+    }
+
+    fun clearNewLibraryDraft() {
+        draftNewLibraryFolderUri = null
+        draftNewLibraryFolderPath = ""
+    }
+
+    fun addLibrary(
+        serverUrlInput: String,
+        passwordInput: String,
+        folderUri: String?,
+        folderPath: String,
+    ) {
+        if (busy) return
+        val cleanedUrl = normaliseUrl(serverUrlInput)
+        if (cleanedUrl.isBlank()) {
             postMessage("Server address cannot be blank.")
             return
         }
-        prefs.serverUrl = cleaned
-        serverUrl = prefs.serverUrl
+        val cleanPath = folderPath.trim()
+        val newLib = LibraryProfile(
+            id = UUID.randomUUID().toString(),
+            name = folderNameFromPath(cleanPath, cleanedUrl),
+            serverUrl = cleanedUrl,
+            password = passwordInput,
+            folderUri = folderUri,
+            folderPath = cleanPath,
+            lastSyncMs = 0L,
+        )
+        val updated = libraries + newLib
+        libraries = updated
+        prefs.libraries = updated
+        clearNewLibraryDraft()
+        selectLibrary(newLib.id)
+    }
+
+    fun deleteLibrary(libraryId: String) {
+        if (busy) return
+        if (libraries.size <= 1) {
+            postMessage("At least one library must remain.")
+            return
+        }
+        val remaining = libraries.filterNot { it.id == libraryId }
+        if (remaining.size == libraries.size) return
+
+        libraries = remaining
+        prefs.libraries = remaining
+        runCatching { catalogDbFileFor(libraryId).delete() }
+
+        if (activeLibraryId == libraryId) {
+            val nextId = remaining.first().id
+            prefs.activeLibraryId = nextId
+            activeLibraryId = nextId
+            Server.clearSession()
+            tracks = emptyList()
+            wantedPlaylists = emptyList()
+            catalogSource = null
+            localFiles = emptyMap()
+            recordedTracks = emptyMap()
+            recordedPlaylists = emptyMap()
+            plan = null
+            selectedSongIds = emptySet()
+            attachFolderForActiveLibrary(showRevokedNotice = false)
+            loadLibraryState(autoRefreshIfConfigured = true, silentRefresh = false)
+        } else {
+            postMessage("Library removed.")
+        }
+    }
+
+    fun updateActiveLibraryCredentials(serverUrlInput: String, passwordInput: String) {
+        if (busy) return
+        val cleanedUrl = normaliseUrl(serverUrlInput)
+        if (cleanedUrl.isBlank()) {
+            postMessage("Server address cannot be blank.")
+            return
+        }
+        val current = activeLibrary
+        val updatedName = if (current.folderPath.isNotBlank()) {
+            folderNameFromPath(current.folderPath, cleanedUrl)
+        } else {
+            folderNameFromPath("", cleanedUrl)
+        }
+        updateLibraryRecord(current.id) {
+            it.copy(
+                name = updatedName,
+                serverUrl = cleanedUrl,
+                password = passwordInput,
+            )
+        }
         Server.clearSession()
-        postMessage("Using $serverUrl")
+        postMessage("Saved settings for ${activeLibrary.name}.")
     }
 
-    fun rememberCurrentUrl() {
-        prefs.rememberUrl(serverUrl)
-        savedUrls = prefs.savedUrls
-        postMessage("Saved $serverUrl")
+    fun onFolderPicked(uri: Uri) {
+        val displayPath = LocalFolder.extractDisplayPath(uri)
+        val targetId = pendingFolderTargetId
+        pendingFolderTargetId = null
+
+        if (targetId == NEW_LIBRARY_DRAFT_ID) {
+            draftNewLibraryFolderUri = uri.toString()
+            draftNewLibraryFolderPath = displayPath
+            return
+        }
+
+        val resolvedId = targetId ?: activeLibraryId
+        val targetLib = libraries.firstOrNull { it.id == resolvedId } ?: return
+        updateLibraryRecord(resolvedId) {
+            it.copy(
+                folderUri = uri.toString(),
+                folderPath = displayPath,
+                name = folderNameFromPath(displayPath, targetLib.serverUrl),
+            )
+        }
+        if (resolvedId == activeLibraryId) {
+            folder = LocalFolder(appContext, uri)
+            selectedSongIds = emptySet()
+            readFolder()
+        } else {
+            postMessage("Updated folder for ${folderNameFromPath(displayPath, targetLib.serverUrl)}.")
+        }
     }
 
-    fun forgetUrl(url: String) {
-        prefs.forgetUrl(url)
-        savedUrls = prefs.savedUrls
+    private fun updateLibraryRecord(
+        libraryId: String,
+        transform: (LibraryProfile) -> LibraryProfile,
+    ) {
+        val updated = libraries.map { if (it.id == libraryId) transform(it) else it }
+        libraries = updated
+        prefs.libraries = updated
     }
 
-    fun savePassword(value: String) {
-        prefs.password = value
-        password = value
-        Server.clearSession()
-        postMessage(if (value.isEmpty()) "Password cleared." else "Password saved.")
-    }
-
+    // ------------------------------------------------------------------------
+    // Settings
+    // ------------------------------------------------------------------------
     fun updatePreferDbCatalog(enabled: Boolean) {
         prefs.preferDbCatalog = enabled
         preferDbCatalog = enabled
@@ -238,16 +414,9 @@ object AppState {
         useRangeResume = enabled
     }
 
-    fun useFolder(uri: Uri) {
-        prefs.folderUri = uri.toString()
-        folder = LocalFolder(appContext, uri)
-        selectedSongIds = emptySet()
-        readFolder()
-    }
-
     fun testConnection() = runExclusively("Testing connection") {
         val failure = withContext(Dispatchers.IO) { Server.testConnection(serverUrl, password) }
-        postMessage(failure ?: "Connected to $serverUrl")
+        postMessage(failure ?: "Connected to ${activeLibrary.name} ($serverUrl)")
     }
 
     // ------------------------------------------------------------------------
@@ -272,16 +441,17 @@ object AppState {
     // ------------------------------------------------------------------------
     // Catalog & Folder actions (Refresh = git fetch)
     // ------------------------------------------------------------------------
-    fun refreshAll(silentOnSuccess: Boolean = false) = runExclusively("Refreshing catalog & folder") {
+    fun refreshAll(silentOnSuccess: Boolean = false) = runExclusively("Refreshing ${activeLibrary.name}") {
+        val libId = activeLibraryId
+        val currentFolder = folder
         val (snapshot, source) = withContext(Dispatchers.IO) {
-            fetchCatalog()
+            fetchCatalog(libId, currentFolder)
         }
         tracks = snapshot.tracks
         wantedPlaylists = snapshot.playlists
         catalogSource = source
         selectedSongIds = emptySet()
 
-        val currentFolder = folder
         if (currentFolder != null) {
             val (files, recTracks, recPlaylists) = withContext(Dispatchers.IO) {
                 syncStore.prepareForFolder(currentFolder)
@@ -303,7 +473,7 @@ object AppState {
         } else {
             val plChanges = p.playlistsToWrite.size + p.playlistsToRemove.size
             buildString {
-                append("${p.syncTracks.size} in sync set (${source.label})")
+                append("${activeLibrary.name}: ${p.syncTracks.size} in sync set (${source.label})")
                 append(" · ${p.toDownload.size} download")
                 if (p.toMove.isNotEmpty()) append(" · ${p.toMove.size} move")
                 if (p.toRemoveTracks.isNotEmpty()) append(" · ${p.toRemoveTracks.size} remove")
@@ -329,17 +499,22 @@ object AppState {
         postMessage("${recTracks.size} synced track(s), ${recPlaylists.size} playlist(s) in ${current.displayPath}.")
     }
 
-    private fun fetchCatalog(): Pair<ServerSnapshot, CatalogSource> {
+    private fun fetchCatalog(
+        libraryId: String,
+        currentFolder: LocalFolder?,
+    ): Pair<ServerSnapshot, CatalogSource> {
         if (preferDbCatalog) {
             val dbResult = runCatching {
-                val cachedDb = File(appContext.filesDir, "library.db")
-                val tempDb = File(appContext.cacheDir, "library.db.part")
+                val cachedDb = catalogDbFileFor(libraryId)
+                val tempDb = File(appContext.cacheDir, "library_$libraryId.db.part")
                 Server.downloadDatabase(serverUrl, password, tempDb) { received, _ ->
                     progressDetail = "library.db · ${formatSize(received)}"
                     !cancelRequested
                 }
                 if (tempDb.exists()) {
                     tempDb.copyTo(cachedDb, overwrite = true)
+                    // Store library.db alongside the music in the SAF folder so they stay paired.
+                    currentFolder?.writeCatalogDb(tempDb)
                     tempDb.delete()
                 }
                 LibraryDbReader.readSnapshot(cachedDb) to CatalogSource.SQLITE_DB
@@ -365,7 +540,7 @@ object AppState {
             removals = p.toRemoveTracks,
             playlistsWrite = p.playlistsToWrite,
             playlistsRemove = p.playlistsToRemove,
-            label = "Syncing music",
+            label = "Syncing ${activeLibrary.name}",
         )
     }
 
@@ -404,8 +579,9 @@ object AppState {
         playlistsRemove: List<SyncedPlaylistRecord>,
         label: String,
     ) = runExclusively(label, useForegroundService = true) {
+        val libId = activeLibraryId
         val current = folder ?: run {
-            postMessage("Choose a music folder in Settings first.")
+            postMessage("Choose a music folder for ${activeLibrary.name} in Settings first.")
             return@runExclusively
         }
 
@@ -435,7 +611,6 @@ object AppState {
                 updateNotification(label, progressDone, totalSteps, progressDetail)
                 val ok = withContext(Dispatchers.IO) {
                     val deleted = current.deleteByRelPath(rec.path)
-                    // Drop the record if file was deleted or already missing from disk.
                     if (deleted || !localFiles.containsKey(rec.path)) {
                         syncStore.deleteTrack(rec.songId)
                         rec.path.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }
@@ -460,7 +635,6 @@ object AppState {
             }
 
             // 2. Move/rename tracks whose song_id + sha256 match but path changed.
-            //    Order moves safely so a destination occupied by another move runs first or parks via cache.
             val pendingMoves = ArrayDeque(moves)
             val stagedCycleMoves = ArrayList<Pair<Track, File>>()
             var deferredStreak = 0
@@ -474,7 +648,6 @@ object AppState {
                 }
                 deferredStreak = 0
 
-                // Cycle (e.g., A <-> B): park `fromPath` in cache and free it so the cycle resolves cleanly.
                 val stillInCycle = pendingMoves.any { it.fromPath == move.track.path }
                 progressDetail = "Moving ${move.track.display}"
                 updateNotification(label, progressDone, totalSteps, progressDetail)
@@ -486,7 +659,7 @@ object AppState {
                             staging.parentFile?.mkdirs()
                             val tempLocal = current.listAll()[move.fromPath]
                                 ?: throw IllegalStateException("Missing source file for move")
-                            val tempUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                            val tempUri = DocumentsContract.buildDocumentUriUsingTree(
                                 current.treeUri, tempLocal.documentId
                             )
                             appContext.contentResolver.openInputStream(tempUri)?.use { input ->
@@ -681,8 +854,7 @@ object AppState {
 
         if (!cancelRequested && (downloaded > 0 || moved > 0 || removed > 0 || playlistsUpdated > 0)) {
             val now = System.currentTimeMillis()
-            prefs.lastSyncMs = now
-            lastSyncMs = now
+            updateLibraryRecord(libId) { it.copy(lastSyncMs = now) }
         }
 
         val summary = buildString {

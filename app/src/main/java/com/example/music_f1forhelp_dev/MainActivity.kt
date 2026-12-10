@@ -114,7 +114,9 @@ private fun AppRoot() {
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
-            AppState.useFolder(uri)
+            AppState.onFolderPicked(uri)
+        } else {
+            AppState.pendingFolderTargetId = null
         }
     }
 
@@ -171,7 +173,12 @@ private fun AppRoot() {
             when (currentTab) {
                 AppTab.SYNC -> SyncScreen()
                 AppTab.LOCAL -> LocalScreen()
-                AppTab.SETTINGS -> SettingsScreen(onPickFolder = { pickFolder.launch(null) })
+                AppTab.SETTINGS -> SettingsScreen(
+                    onPickFolderFor = { targetId ->
+                        AppState.pendingFolderTargetId = targetId
+                        pickFolder.launch(null)
+                    },
+                )
             }
         }
     }

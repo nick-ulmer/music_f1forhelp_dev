@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -35,147 +37,280 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.music_f1forhelp_dev.AppState
 import com.example.music_f1forhelp_dev.UpdateStatus
+import com.example.music_f1forhelp_dev.data.LibraryProfile
 import com.example.music_f1forhelp_dev.data.Prefs
+import com.example.music_f1forhelp_dev.data.folderNameFromPath
 import com.example.music_f1forhelp_dev.ui.components.SectionHeader
+import com.example.music_f1forhelp_dev.ui.components.StatusPill
 import com.example.music_f1forhelp_dev.ui.components.middleEllipsis
 
 @Composable
-fun SettingsScreen(onPickFolder: () -> Unit) {
-    var urlDraft by remember(AppState.serverUrl) { mutableStateOf(AppState.serverUrl) }
-    var passwordDraft by remember(AppState.password) { mutableStateOf(AppState.password) }
+fun SettingsScreen(onPickFolderFor: (targetId: String) -> Unit) {
+    val active = AppState.activeLibrary
+    var urlDraft by remember(active.id, active.serverUrl) { mutableStateOf(active.serverUrl) }
+    var passwordDraft by remember(active.id, active.password) { mutableStateOf(active.password) }
+
+    var showAddDialog by remember { mutableStateOf(false) }
+    var newUrlDraft by remember { mutableStateOf(Prefs.DEFAULT_SERVER_URL) }
+    var newPasswordDraft by remember { mutableStateOf("") }
+    var libraryPendingDelete by remember { mutableStateOf<LibraryProfile?>(null) }
+
+    if (showAddDialog) {
+        val draftPath = AppState.draftNewLibraryFolderPath
+        val derivedName = folderNameFromPath(draftPath, newUrlDraft)
+        AlertDialog(
+            onDismissRequest = {
+                showAddDialog = false
+                AppState.clearNewLibraryDraft()
+            },
+            title = { Text("Add Library") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Name: $derivedName",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    OutlinedTextField(
+                        value = newUrlDraft,
+                        onValueChange = { newUrlDraft = it },
+                        label = { Text("Server URL") },
+                        placeholder = { Text(Prefs.DEFAULT_SERVER_URL) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newPasswordDraft,
+                        onValueChange = { newPasswordDraft = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = if (draftPath.isNotBlank()) "Folder: $draftPath" else "Folder: Not chosen yet",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    OutlinedButton(
+                        onClick = { onPickFolderFor(AppState.NEW_LIBRARY_DRAFT_ID) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (draftPath.isBlank()) "Choose Folder" else "Change Folder")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showAddDialog = false
+                        AppState.addLibrary(
+                            serverUrlInput = newUrlDraft,
+                            passwordInput = newPasswordDraft,
+                            folderUri = AppState.draftNewLibraryFolderUri,
+                            folderPath = AppState.draftNewLibraryFolderPath,
+                        )
+                        newUrlDraft = Prefs.DEFAULT_SERVER_URL
+                        newPasswordDraft = ""
+                    },
+                    enabled = newUrlDraft.isNotBlank(),
+                ) {
+                    Text("Save & Use")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAddDialog = false
+                        AppState.clearNewLibraryDraft()
+                    },
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    libraryPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { libraryPendingDelete = null },
+            title = { Text("Remove library?") },
+            text = {
+                Text("Remove \"${target.name}\" from saved libraries? Your local music files on disk will not be deleted.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        libraryPendingDelete = null
+                        AppState.deleteLibrary(target.id)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { libraryPendingDelete = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
-        // ---- Server address ------------------------------------------------
+        // ---- Libraries list ------------------------------------------------
         item {
-            SectionHeader("Server")
-            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                OutlinedTextField(
-                    value = urlDraft,
-                    onValueChange = { urlDraft = it },
-                    label = { Text("Server URL") },
-                    placeholder = { Text(Prefs.DEFAULT_SERVER_URL) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "https:// is added automatically if omitted.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { AppState.useServerUrl(urlDraft) },
-                        enabled = !AppState.busy,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Use") }
-                    OutlinedButton(
-                        onClick = {
-                            AppState.useServerUrl(urlDraft)
-                            AppState.rememberCurrentUrl()
-                        },
-                        enabled = !AppState.busy,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Save to list") }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-
-        items(AppState.savedUrls, key = { it }) { saved ->
-            val inUse = saved == AppState.serverUrl
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = !AppState.busy) {
-                        urlDraft = saved
-                        AppState.useServerUrl(saved)
-                    }
-                    .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(end = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = if (inUse) "● ${middleEllipsis(saved, 46)}" else "   ${middleEllipsis(saved, 46)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = if (inUse) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (inUse) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                SectionHeader("Libraries")
                 TextButton(
-                    onClick = { AppState.forgetUrl(saved) },
+                    onClick = {
+                        AppState.clearNewLibraryDraft()
+                        newUrlDraft = Prefs.DEFAULT_SERVER_URL
+                        newPasswordDraft = ""
+                        showAddDialog = true
+                    },
                     enabled = !AppState.busy,
-                ) { Text("✕") }
+                ) {
+                    Text("+ Add Library")
+                }
+            }
+        }
+
+        items(AppState.libraries, key = { it.id }) { lib ->
+            val isActive = lib.id == active.id
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !AppState.busy && !isActive) {
+                        AppState.selectLibrary(lib.id)
+                    }
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = if (isActive) "● ${lib.name}" else "○ ${lib.name}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isActive) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isActive) {
+                            StatusPill(
+                                text = "Active",
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (lib.folderPath.isNotBlank()) lib.folderPath else "No folder chosen",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = middleEllipsis(lib.serverUrl, 44),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.outline,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (AppState.libraries.size > 1) {
+                    TextButton(
+                        onClick = { libraryPendingDelete = lib },
+                        enabled = !AppState.busy,
+                    ) {
+                        Text("✕")
+                    }
+                }
             }
             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
         }
 
-        // ---- Password ------------------------------------------------------
+        // ---- Focused library details ---------------------------------------
         item {
             Spacer(Modifier.height(12.dp))
-            SectionHeader("Authentication")
-            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                OutlinedTextField(
-                    value = passwordDraft,
-                    onValueChange = { passwordDraft = it },
-                    label = { Text("Server password") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { AppState.savePassword(passwordDraft) },
-                        enabled = !AppState.busy,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Save") }
-                    OutlinedButton(
-                        onClick = {
-                            passwordDraft = ""
-                            AppState.savePassword("")
-                        },
-                        enabled = !AppState.busy,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Clear") }
-                    OutlinedButton(
-                        onClick = {
-                            AppState.useServerUrl(urlDraft)
-                            AppState.savePassword(passwordDraft)
-                            AppState.testConnection()
-                        },
-                        enabled = !AppState.busy,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Test") }
-                }
-            }
-        }
-
-        // ---- Music folder --------------------------------------------------
-        item {
-            Spacer(Modifier.height(12.dp))
-            SectionHeader("Local Music Folder")
+            SectionHeader("Focused Library · ${active.name}")
             ElevatedCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    OutlinedTextField(
+                        value = urlDraft,
+                        onValueChange = { urlDraft = it },
+                        label = { Text("Server URL") },
+                        placeholder = { Text(Prefs.DEFAULT_SERVER_URL) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = passwordDraft,
+                        onValueChange = { passwordDraft = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                AppState.updateActiveLibraryCredentials(urlDraft, passwordDraft)
+                            },
+                            enabled = !AppState.busy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Save") }
+                        OutlinedButton(
+                            onClick = {
+                                AppState.updateActiveLibraryCredentials(urlDraft, passwordDraft)
+                                AppState.testConnection()
+                            },
+                            enabled = !AppState.busy,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Test") }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider()
+                    Spacer(Modifier.height(12.dp))
+
                     Text(
-                        text = AppState.folder?.displayPath ?: "Not chosen yet",
+                        text = if (active.folderPath.isNotBlank()) {
+                            "Folder: ${active.folderPath}"
+                        } else {
+                            "Folder: Not chosen yet"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -183,14 +318,17 @@ fun SettingsScreen(onPickFolder: () -> Unit) {
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Granted via Storage Access Framework for this folder only.",
+                        text = "Stores music, playlists, library.db, and _sync/library.db together in this folder.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onPickFolder, enabled = !AppState.busy) {
-                            Text(if (AppState.folder == null) "Choose folder" else "Change folder")
+                        Button(
+                            onClick = { onPickFolderFor(active.id) },
+                            enabled = !AppState.busy,
+                        ) {
+                            Text(if (AppState.folder == null) "Choose Folder" else "Change Folder")
                         }
                         OutlinedButton(
                             onClick = { AppState.verifyAll() },
@@ -215,7 +353,7 @@ fun SettingsScreen(onPickFolder: () -> Unit) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Prefer library.db catalog", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Download SQLite snapshot and diff locally (falls back to /tracks).",
+                            "Download SQLite snapshot into the music folder and diff locally (falls back to /tracks).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -268,7 +406,7 @@ fun SettingsScreen(onPickFolder: () -> Unit) {
                     when (val status = AppState.updateStatus) {
                         UpdateStatus.Idle -> {
                             Text(
-                                text = "Checks GET /app/version on your server for a newer APK.",
+                                text = "Checks GET /app/version on ${active.name} for a newer APK.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

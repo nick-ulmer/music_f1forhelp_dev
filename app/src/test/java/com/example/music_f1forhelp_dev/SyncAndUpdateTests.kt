@@ -8,6 +8,7 @@ import com.example.music_f1forhelp_dev.data.Track
 import com.example.music_f1forhelp_dev.data.TrackSyncStatus
 import com.example.music_f1forhelp_dev.data.WantedPlaylist
 import com.example.music_f1forhelp_dev.data.buildM3u8Content
+import com.example.music_f1forhelp_dev.data.folderNameFromPath
 import com.example.music_f1forhelp_dev.data.formatDuration
 import com.example.music_f1forhelp_dev.data.formatSize
 import com.example.music_f1forhelp_dev.data.normaliseUrl
@@ -170,6 +171,13 @@ class SyncAndUpdateTests {
         assertTrue(shortened.startsWith("https://"))
         assertTrue(shortened.endsWith(".dev"))
         assertEquals("short", middleEllipsis("short", maxChars = 24))
+    }
+
+    @Test
+    fun folderNameFromPathUsesLeafDirectoryOrUrlHostFallback() {
+        assertEquals("Sync", folderNameFromPath("Music/Sync", "https://music.f1forhelp.dev"))
+        assertEquals("MyTunes", folderNameFromPath("MyTunes/", "https://music.f1forhelp.dev"))
+        assertEquals("music.f1forhelp.dev", folderNameFromPath("", "https://music.f1forhelp.dev"))
     }
 
     @Test

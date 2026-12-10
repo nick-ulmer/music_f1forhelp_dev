@@ -26,11 +26,7 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
     )
 
     val displayPath: String
-        get() = try {
-            Uri.decode(treeUri.lastPathSegment ?: treeUri.toString()).substringAfter(':')
-        } catch (_: Exception) {
-            treeUri.toString()
-        }
+        get() = extractDisplayPath(treeUri)
 
     fun listAll(): Map<String, LocalFile> {
         val found = HashMap<String, LocalFile>()
@@ -61,6 +57,7 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
                             directoryCache[relPath] = documentId
                             pending.add(documentId to relPath)
                         } else {
+                            if (prefix.isEmpty() && name in IGNORED_ROOT_FILES) continue
                             found[relPath] = LocalFile(relPath, size, documentId)
                         }
                     }
@@ -70,6 +67,26 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
             }
         }
         return found
+    }
+
+    fun readCatalogDb(destination: File): Boolean {
+        val dbDocId = findChild(rootDocumentId, CATALOG_DB_NAME, directoriesOnly = false) ?: return false
+        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, dbDocId)
+        return try {
+            destination.parentFile?.mkdirs()
+            resolver.openInputStream(uri)?.use { input ->
+                destination.outputStream().use { output ->
+                    input.copyTo(output, 64 * 1024)
+                }
+            } ?: return false
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun writeCatalogDb(source: File) {
+        writeFile(CATALOG_DB_NAME, source)
     }
 
     fun readSyncDb(destination: File): Boolean {
@@ -410,6 +427,20 @@ class LocalFolder(private val context: Context, val treeUri: Uri) {
     companion object {
         const val SYNC_DIR = "_sync"
         const val SYNC_DB_NAME = "library.db"
+        const val CATALOG_DB_NAME = "library.db"
+        private val IGNORED_ROOT_FILES = setOf(
+            "library.db",
+            "library.db-wal",
+            "library.db-shm",
+            "library.db-journal",
+        )
+
+        fun extractDisplayPath(treeUri: Uri): String =
+            try {
+                Uri.decode(treeUri.lastPathSegment ?: treeUri.toString()).substringAfter(':')
+            } catch (_: Exception) {
+                treeUri.toString()
+            }
 
         fun fromSaved(context: Context, saved: String?): LocalFolder? {
             if (saved.isNullOrBlank()) return null

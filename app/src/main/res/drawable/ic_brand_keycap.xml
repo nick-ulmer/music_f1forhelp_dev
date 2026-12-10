@@ -27,15 +27,15 @@
         android:scaleX="0.98"
         android:scaleY="0.98">
         <group
-            android:translateX="108"
+            android:translateX="107"
             android:translateY="144"
             android:rotation="-22">
             <path
                 android:fillColor="#FFFFFF"
-                android:pathData="M-23.5,0 A23.5,17 0 1,0 23.5,0 A23.5,17 0 1,0 -23.5,0 Z" />
+                android:pathData="M-23.5,0 A23.5,16.5 0 1,0 23.5,0 A23.5,16.5 0 1,0 -23.5,0 Z" />
         </group>
         <path
             android:fillColor="#FFFFFF"
-            android:pathData="M122,141 V54 H134 C145,68 167,74 167,101 C167,114 160,124 153,130 C156,118 155,106 147,97 C142,90 137,87 134,86 V141 Z" />
+            android:pathData="M116.65,142 V54 H129.65 C140.5,68 164,74 164,101 C164,114 157,124 150,130 C153,118 152,106 144,97 C139,90 133,87 129.65,86 V139.71 Z" />
     </group>
 </vector>

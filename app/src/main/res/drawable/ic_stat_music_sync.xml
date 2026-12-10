@@ -25,16 +25,16 @@
             android:translateX="2"
             android:translateY="0">
             <group
-                android:translateX="106"
+                android:translateX="105"
                 android:translateY="144"
                 android:rotation="-22">
                 <path
                     android:fillColor="#FFFFFF"
-                    android:pathData="M-23,0 A23,16.5 0 1,0 23,0 A23,16.5 0 1,0 -23,0 Z" />
+                    android:pathData="M-23,0 A23,16 0 1,0 23,0 A23,16 0 1,0 -23,0 Z" />
             </group>
             <path
                 android:fillColor="#FFFFFF"
-                android:pathData="M120,141 V56 H132 C143,70 165,76 165,102 C165,115 158,124 151,130 C154,118 153,107 146,98 C141,91 136,88 132,87 V141 Z" />
+                android:pathData="M114.15,142 V56 H127.15 C138,70 162,76 162,102 C162,115 155,124 148,130 C151,118 150,107 143,98 C137,91 131,88 127.15,87 V139.72 Z" />
         </group>
     </group>
 </vector>
