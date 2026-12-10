@@ -85,7 +85,7 @@ class SyncService : Service() {
         )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(com.example.music_f1forhelp_dev.R.drawable.ic_stat_music_sync)
             .setContentTitle(title)
             .setContentText(detail.ifBlank { "Working…" })
             .setOngoing(true)

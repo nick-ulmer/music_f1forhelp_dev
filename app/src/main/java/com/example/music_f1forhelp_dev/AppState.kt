@@ -146,8 +146,10 @@ object AppState {
         message = null
     }
 
-    private fun postMessage(text: String) {
-        message = text
+    private fun postMessage(text: String, showSnackbar: Boolean = true) {
+        if (showSnackbar) {
+            message = text
+        }
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         activityLog = (listOf("[$stamp] $text") + activityLog).take(40)
     }
@@ -155,7 +157,6 @@ object AppState {
     private fun loadStartupState() {
         val cachedDb = File(appContext.filesDir, "library.db")
         val currentFolder = folder
-        if ((!cachedDb.exists() || cachedDb.length() == 0L) && currentFolder == null) return
 
         scope.launch {
             val snapshot = if (cachedDb.exists() && cachedDb.length() > 0L) {
@@ -187,6 +188,10 @@ object AppState {
                 recordedPlaylists = localState.third
             }
             recomputePlan()
+
+            if (password.isNotBlank() && !busy) {
+                refreshAll(silentOnSuccess = true)
+            }
         }
     }
 
@@ -267,7 +272,7 @@ object AppState {
     // ------------------------------------------------------------------------
     // Catalog & Folder actions (Refresh = git fetch)
     // ------------------------------------------------------------------------
-    fun refreshAll() = runExclusively("Refreshing catalog & folder") {
+    fun refreshAll(silentOnSuccess: Boolean = false) = runExclusively("Refreshing catalog & folder") {
         val (snapshot, source) = withContext(Dispatchers.IO) {
             fetchCatalog()
         }
@@ -293,20 +298,19 @@ object AppState {
         recomputePlan()
 
         val p = plan
-        postMessage(
-            if (p == null) {
-                "Loaded ${snapshot.tracks.count { it.inSyncSet }} synced tracks (${source.label}). Choose a folder to diff."
-            } else {
-                val plChanges = p.playlistsToWrite.size + p.playlistsToRemove.size
-                buildString {
-                    append("${p.syncTracks.size} in sync set (${source.label})")
-                    append(" · ${p.toDownload.size} download")
-                    if (p.toMove.isNotEmpty()) append(" · ${p.toMove.size} move")
-                    if (p.toRemoveTracks.isNotEmpty()) append(" · ${p.toRemoveTracks.size} remove")
-                    if (plChanges > 0) append(" · $plChanges playlist(s)")
-                }
+        val summaryText = if (p == null) {
+            "Loaded ${snapshot.tracks.count { it.inSyncSet }} synced tracks (${source.label}). Choose a folder to diff."
+        } else {
+            val plChanges = p.playlistsToWrite.size + p.playlistsToRemove.size
+            buildString {
+                append("${p.syncTracks.size} in sync set (${source.label})")
+                append(" · ${p.toDownload.size} download")
+                if (p.toMove.isNotEmpty()) append(" · ${p.toMove.size} move")
+                if (p.toRemoveTracks.isNotEmpty()) append(" · ${p.toRemoveTracks.size} remove")
+                if (plChanges > 0) append(" · $plChanges playlist(s)")
             }
-        )
+        }
+        postMessage(summaryText, showSnackbar = !silentOnSuccess)
     }
 
     fun readFolder() = runExclusively("Scanning local folder") {

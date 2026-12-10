@@ -37,10 +37,12 @@ import com.example.music_f1forhelp_dev.AppState
 import com.example.music_f1forhelp_dev.data.SyncedPlaylistRecord
 import com.example.music_f1forhelp_dev.data.SyncedTrackRecord
 import com.example.music_f1forhelp_dev.data.Track
+import com.example.music_f1forhelp_dev.data.TrackMove
 import com.example.music_f1forhelp_dev.data.TrackSyncStatus
 import com.example.music_f1forhelp_dev.data.WantedPlaylist
 import com.example.music_f1forhelp_dev.data.formatDuration
 import com.example.music_f1forhelp_dev.data.formatSize
+import com.example.music_f1forhelp_dev.ui.components.SectionHeader
 import com.example.music_f1forhelp_dev.ui.components.StatusPill
 import com.example.music_f1forhelp_dev.ui.components.middleEllipsis
 
@@ -267,8 +269,68 @@ fun SyncScreen() {
             }
         }
 
+        if (plan != null && plan.hasChanges) {
+            item {
+                SectionHeader("Pending Sync Changes (${plan.totalChanges})")
+            }
+
+            items(plan.toDownload, key = { "pending_dl:${it.songId}" }) { track ->
+                PendingChangeRow(
+                    title = track.title,
+                    detail = "[${track.songId}] ${track.artist} · ${track.path} · ${formatSize(track.sizeBytes)}",
+                    badgeText = "Download",
+                    isDestructive = false,
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+            }
+
+            items(plan.toMove, key = { "pending_mv:${it.track.songId}" }) { move: TrackMove ->
+                PendingChangeRow(
+                    title = move.track.title,
+                    detail = "[${move.track.songId}] ${middleEllipsis(move.fromPath, 24)} → ${middleEllipsis(move.track.path, 24)}",
+                    badgeText = "Move",
+                    isDestructive = false,
+                    isTertiary = true,
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+            }
+
+            items(plan.toRemoveTracks, key = { "pending_rm:${it.songId}" }) { rec ->
+                PendingChangeRow(
+                    title = rec.path.substringAfterLast('/'),
+                    detail = "[${rec.songId}] ${rec.path} · ${formatSize(rec.sizeBytes)}",
+                    badgeText = "Remove",
+                    isDestructive = true,
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+            }
+
+            items(plan.playlistsToWrite, key = { "pending_plw:${it.file}" }) { pl ->
+                PendingChangeRow(
+                    title = pl.name,
+                    detail = "${pl.file} · ${pl.trackCount} track(s)",
+                    badgeText = "Playlist",
+                    isDestructive = false,
+                    isTertiary = true,
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+            }
+
+            items(plan.playlistsToRemove, key = { "pending_plr:${it.file}" }) { pl ->
+                PendingChangeRow(
+                    title = pl.file.substringAfterLast('/'),
+                    detail = pl.file,
+                    badgeText = "Remove Playlist",
+                    isDestructive = true,
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+            }
+        }
+
         if (syncTracks.isNotEmpty() || (plan?.toRemoveTracks?.isNotEmpty() == true) || AppState.wantedPlaylists.isNotEmpty()) {
             item {
+                Spacer(Modifier.height(6.dp))
+                SectionHeader("Server Library — Sync Set (${syncTracks.size} tracks)")
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
@@ -542,6 +604,51 @@ private fun RemovedPlaylistRow(pl: SyncedPlaylistRecord) {
             }
             Text(
                 text = pl.file,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PendingChangeRow(
+    title: String,
+    detail: String,
+    badgeText: String,
+    isDestructive: Boolean,
+    isTertiary: Boolean = false,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                val (bg, fg) = when {
+                    isDestructive -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                    isTertiary -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+                    else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                }
+                StatusPill(text = badgeText, containerColor = bg, contentColor = fg)
+            }
+            Text(
+                text = detail,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

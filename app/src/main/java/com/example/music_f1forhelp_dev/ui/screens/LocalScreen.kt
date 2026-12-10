@@ -118,7 +118,7 @@ fun LocalScreen() {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = folder?.displayPath ?: "No music folder chosen",
+                        text = folder?.displayPath?.let { "On Device · $it" } ?: "On Device · No folder chosen",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
