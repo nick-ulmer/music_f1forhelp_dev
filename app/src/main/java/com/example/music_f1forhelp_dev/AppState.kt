@@ -45,7 +45,8 @@ import java.util.UUID
 sealed interface UpdateStatus {
     data object Idle : UpdateStatus
     data object Checking : UpdateStatus
-    data class UpToDate(val current: InstalledAppVersion) : UpdateStatus
+    data object NoneOnServer : UpdateStatus
+    data class UpToDate(val current: InstalledAppVersion, val remote: AppVersionInfo) : UpdateStatus
     data class Available(val current: InstalledAppVersion, val remote: AppVersionInfo) : UpdateStatus
     data class ReadyToInstall(val remote: AppVersionInfo, val apkFile: File) : UpdateStatus
     data class Error(val message: String) : UpdateStatus
@@ -139,6 +140,12 @@ object AppState {
         private set
     var updateStatus by mutableStateOf<UpdateStatus>(UpdateStatus.Idle)
         private set
+    var dismissedUpdateVersionCode by mutableStateOf<Long?>(null)
+        private set
+    private var pendingInstallApkFile: File? = null
+
+    val hasActionableUpdate: Boolean
+        get() = updateStatus is UpdateStatus.Available || updateStatus is UpdateStatus.ReadyToInstall
 
     val busy: Boolean get() = activity != null
 
@@ -152,7 +159,7 @@ object AppState {
         activeLibraryId = prefs.activeLibraryId
         preferDbCatalog = prefs.preferDbCatalog
         useRangeResume = prefs.useRangeResume
-        installedVersion = AppUpdater.getInstalledVersion(appContext)
+        installedVersion = AppUpdater.getInstalledVersion()
         updateStatus = UpdateStatus.Idle
 
         attachFolderForActiveLibrary(showRevokedNotice = true)
@@ -267,6 +274,8 @@ object AppState {
         recordedPlaylists = emptyMap()
         plan = null
         selectedSongIds = emptySet()
+        updateStatus = UpdateStatus.Idle
+        dismissedUpdateVersionCode = null
 
         attachFolderForActiveLibrary(showRevokedNotice = true)
         loadLibraryState(autoRefreshIfConfigured = true, silentRefresh = false)
@@ -360,6 +369,8 @@ object AppState {
             )
         }
         Server.clearSession()
+        updateStatus = UpdateStatus.Idle
+        dismissedUpdateVersionCode = null
         postMessage("Saved settings for ${activeLibrary.name}.")
     }
 
@@ -481,6 +492,10 @@ object AppState {
             }
         }
         postMessage(summaryText, showSnackbar = !silentOnSuccess)
+
+        if (!cancelRequested && password.isNotBlank()) {
+            checkForAppUpdateInternal(silent = true)
+        }
     }
 
     fun readFolder() = runExclusively("Scanning local folder") {
@@ -940,32 +955,69 @@ object AppState {
     // ------------------------------------------------------------------------
     // App self-update
     // ------------------------------------------------------------------------
+    fun dismissUpdateBanner(versionCode: Long) {
+        dismissedUpdateVersionCode = versionCode
+    }
+
     fun checkForAppUpdate() {
         if (busy) return
-        updateStatus = UpdateStatus.Checking
+        checkForAppUpdateInternal(silent = false)
+    }
+
+    private fun checkForAppUpdateInternal(silent: Boolean) {
+        if (password.isBlank()) {
+            if (!silent) {
+                updateStatus = UpdateStatus.Error("Set a server password first.")
+            }
+            return
+        }
+        if (!silent) {
+            updateStatus = UpdateStatus.Checking
+        }
+        val targetUrl = serverUrl
+        val targetPassword = password
         scope.launch {
             try {
                 val remote = withContext(Dispatchers.IO) {
-                    Server.fetchAppVersion(serverUrl, password)
+                    Server.fetchAppVersion(targetUrl, targetPassword)
                 }
-                updateStatus = if (remote.versionCode > installedVersion.versionCode) {
-                    UpdateStatus.Available(installedVersion, remote)
+                if (remote == null) {
+                    updateStatus = UpdateStatus.NoneOnServer
+                    return@launch
+                }
+                if (remote.versionCode <= installedVersion.versionCode) {
+                    updateStatus = UpdateStatus.UpToDate(installedVersion, remote)
+                    return@launch
+                }
+
+                // Reuse already-verified cached APK if present for this exact version.
+                val cachedApk = AppUpdater.updateFile(appContext, remote)
+                val alreadyVerified = withContext(Dispatchers.IO) {
+                    cachedApk.exists() &&
+                        (remote.sizeBytes <= 0L || cachedApk.length() == remote.sizeBytes) &&
+                        (remote.sha256.isNullOrBlank() || sha256Hex(cachedApk).equals(remote.sha256, ignoreCase = true))
+                }
+                updateStatus = if (alreadyVerified) {
+                    UpdateStatus.ReadyToInstall(remote, cachedApk)
                 } else {
-                    UpdateStatus.UpToDate(installedVersion)
+                    UpdateStatus.Available(installedVersion, remote)
                 }
             } catch (error: Exception) {
-                updateStatus = UpdateStatus.Error(error.message ?: "Update check failed.")
+                if (!silent) {
+                    updateStatus = UpdateStatus.Error(error.message ?: "Update check failed.")
+                }
             }
         }
     }
 
     fun downloadUpdateApk(remote: AppVersionInfo) = runExclusively("Downloading app update") {
-        val apkFile = AppUpdater.updateFile(appContext)
+        val apkFile = AppUpdater.updateFile(appContext, remote)
         progressTotal = 1
         progressDone = 0
         withContext(Dispatchers.IO) {
             Server.downloadApk(
-                apkUrl = remote.apkUrl,
+                versionCode = remote.versionCode,
+                expectedSize = remote.sizeBytes,
                 baseUrl = serverUrl,
                 password = password,
                 destination = apkFile,
@@ -977,18 +1029,58 @@ object AppState {
                 }
                 !cancelRequested
             }
+
+            if (remote.sizeBytes > 0L && apkFile.length() != remote.sizeBytes) {
+                apkFile.delete()
+                throw IllegalStateException("APK size mismatch (${apkFile.length()} vs ${remote.sizeBytes})")
+            }
+
+            if (!remote.sha256.isNullOrBlank()) {
+                progressDetail = "Verifying APK SHA-256"
+                val actualHash = sha256Hex(apkFile)
+                if (!actualHash.equals(remote.sha256, ignoreCase = true)) {
+                    apkFile.delete()
+                    throw IllegalStateException("APK SHA-256 verification failed")
+                }
+            }
+
+            AppUpdater.cleanupOtherUpdates(appContext, apkFile)
         }
         progressDone = 1
         updateStatus = UpdateStatus.ReadyToInstall(remote, apkFile)
-        postMessage("Update v${remote.versionName} downloaded and ready to install.")
+        postMessage("Update v${remote.versionName} verified and ready to install.")
     }
 
     fun installDownloadedApk(apkFile: File) {
+        if (!apkFile.exists()) {
+            postMessage("Downloaded APK is missing—please download it again.")
+            updateStatus = UpdateStatus.Idle
+            return
+        }
+        if (!AppUpdater.canInstallPackages(appContext)) {
+            pendingInstallApkFile = apkFile
+            postMessage("Allow 'Install unknown apps' for Music Sync to install updates.")
+            try {
+                appContext.startActivity(AppUpdater.buildUnknownSourcesIntent(appContext))
+            } catch (error: Exception) {
+                postMessage("Open Settings to allow unknown apps: ${error.message}")
+            }
+            return
+        }
+        pendingInstallApkFile = null
         try {
             val intent = AppUpdater.buildInstallIntent(appContext, apkFile)
             appContext.startActivity(intent)
         } catch (error: Exception) {
             postMessage("Could not launch installer: ${error.message}")
+        }
+    }
+
+    fun resumePendingInstallIfPermitted() {
+        val pending = pendingInstallApkFile ?: return
+        if (AppUpdater.canInstallPackages(appContext)) {
+            pendingInstallApkFile = null
+            installDownloadedApk(pending)
         }
     }
 

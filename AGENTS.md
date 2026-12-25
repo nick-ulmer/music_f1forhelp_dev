@@ -41,10 +41,10 @@ This repo is the Android client (`com.example.music_f1forhelp_dev`, `minSdk 26`,
 - `app/src/main/java/com/example/music_f1forhelp_dev/data/Track.kt` — `Track` (`songId`, `path`, `status`, `folderSync`, `sha256`), `WantedPlaylist`, `SyncedTrackRecord`, `SyncedPlaylistRecord`, `SyncPlan`, `buildM3u8Content`, `sha256Hex`.
 - `app/src/main/java/com/example/music_f1forhelp_dev/data/LibraryDbReader.kt` — Reads `v_tracks`, `v_playlists`, `playlist_tracks`, `v_folder_playlists`, and `v_folder_playlist_tracks` from `library.db` (schema v2).
 - `app/src/main/java/com/example/music_f1forhelp_dev/data/SyncStateStore.kt` — Manages `_sync/library.db` (`synced_tracks`, `synced_playlists`) staged in `filesDir` and synced to SAF `_sync/library.db`.
-- `app/src/main/java/com/example/music_f1forhelp_dev/data/Server.kt` — Cookie-based `POST /login` (303 redirect check + auto-relogin on `401`/`403`), `GET /tracks?status=active`, `GET /database`, `GET /app/version`, and `Range`-resumable `GET /tracks/{songId}/download`.
+- `app/src/main/java/com/example/music_f1forhelp_dev/data/Server.kt` — Cookie-based `POST /login` (303 redirect check + auto-relogin on `401`/`403`), `GET /tracks?status=active`, `GET /database`, `GET /apk/version` (404-safe), `GET /apk/download/{versionCode}`, and `Range`-resumable `GET /tracks/{songId}/download`.
 - `app/src/main/java/com/example/music_f1forhelp_dev/data/LocalFolder.kt` — SAF cursor walker (skipping `_sync`), move/rename with copy+delete fallback, playlist writes, empty directory pruning, and SHA-256 hashing.
 - `app/src/main/java/com/example/music_f1forhelp_dev/data/Prefs.kt` — `SharedPreferences` for server URL, saved URL list, password, SAF URI, and sync toggles.
-- `app/src/main/java/com/example/music_f1forhelp_dev/data/AppUpdater.kt` — `GET /app/version` parser and `FileProvider` APK install intent (`res/xml/file_paths.xml`, `REQUEST_INSTALL_PACKAGES`).
+- `app/src/main/java/com/example/music_f1forhelp_dev/data/AppUpdater.kt` — `GET /apk/version` parser (`BuildConfig.VERSION_CODE`), `canRequestPackageInstalls()` check, and `FileProvider` APK install intent (`res/xml/file_paths.xml`, `REQUEST_INSTALL_PACKAGES`).
 - `app/src/main/java/com/example/music_f1forhelp_dev/sync/SyncService.kt` — Foreground service (`FOREGROUND_SERVICE_TYPE_DATA_SYNC`) for long syncs.
 - `app/src/main/java/com/example/music_f1forhelp_dev/ui/components/CommonComponents.kt` — `SectionHeader`, `StatusPill`, `SyncProgressBanner`, `middleEllipsis`.
 - `app/src/main/java/com/example/music_f1forhelp_dev/ui/screens/SyncScreen.kt` — Summary card, `Refresh` / `Sync` buttons, search/filter chips (`All`, `Download`, `Move`, `Remove`, `Synced`, `Playlists`), selective track downloads.
@@ -54,12 +54,15 @@ This repo is the Android client (`com.example.music_f1forhelp_dev`, `minSdk 26`,
 
 ## Backend Contract for Self-Update (`music-server`)
 
-`GET /app/version` should return:
+`GET /apk/version` returns (or 404 if none uploaded):
 ```json
 {
-  "versionCode": 2,
-  "versionName": "1.1",
-  "apkUrl": "/app/download",
-  "notes": "Optional release notes"
+  "version_name": "1.1",
+  "version_code": 2,
+  "notes": "Optional release notes",
+  "uploaded_at": "2026-12-13T22:24:39+00:00",
+  "size_bytes": 5123456,
+  "sha256": "<64 hex chars>"
 }
 ```
+And `GET /apk/download/{version_code}` serves that specific APK.

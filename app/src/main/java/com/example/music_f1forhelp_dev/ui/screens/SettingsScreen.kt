@@ -40,6 +40,7 @@ import com.example.music_f1forhelp_dev.UpdateStatus
 import com.example.music_f1forhelp_dev.data.LibraryProfile
 import com.example.music_f1forhelp_dev.data.Prefs
 import com.example.music_f1forhelp_dev.data.folderNameFromPath
+import com.example.music_f1forhelp_dev.data.formatSize
 import com.example.music_f1forhelp_dev.ui.components.SectionHeader
 import com.example.music_f1forhelp_dev.ui.components.StatusPill
 import com.example.music_f1forhelp_dev.ui.components.middleEllipsis
@@ -406,7 +407,7 @@ fun SettingsScreen(onPickFolderFor: (targetId: String) -> Unit) {
                     when (val status = AppState.updateStatus) {
                         UpdateStatus.Idle -> {
                             Text(
-                                text = "Checks GET /app/version on ${active.name} for a newer APK.",
+                                text = "Checks GET /apk/version on ${active.name} for a newer APK.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -417,16 +418,28 @@ fun SettingsScreen(onPickFolderFor: (targetId: String) -> Unit) {
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
+                        UpdateStatus.NoneOnServer -> {
+                            Text(
+                                text = "No APK published on server (404).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         is UpdateStatus.UpToDate -> {
                             Text(
-                                text = "You are on the latest version.",
+                                text = "You are on the latest version (server has v${status.remote.versionName}, code ${status.remote.versionCode}).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
                         }
                         is UpdateStatus.Available -> {
                             Text(
-                                text = "Available: v${status.remote.versionName} (code ${status.remote.versionCode})",
+                                text = buildString {
+                                    append("Available: v${status.remote.versionName} (code ${status.remote.versionCode})")
+                                    if (status.remote.sizeBytes > 0L) {
+                                        append(" · ").append(formatSize(status.remote.sizeBytes))
+                                    }
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.SemiBold,
@@ -449,7 +462,7 @@ fun SettingsScreen(onPickFolderFor: (targetId: String) -> Unit) {
                         }
                         is UpdateStatus.ReadyToInstall -> {
                             Text(
-                                text = "v${status.remote.versionName} is downloaded and ready.",
+                                text = "v${status.remote.versionName} is verified and ready to install.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )

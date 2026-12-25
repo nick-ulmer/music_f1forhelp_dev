@@ -4,6 +4,7 @@ import android.content.ContextWrapper
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.example.music_f1forhelp_dev.data.AppVersionInfo
 import com.example.music_f1forhelp_dev.data.LibraryDbReader
 import com.example.music_f1forhelp_dev.data.LibraryProfile
 import com.example.music_f1forhelp_dev.data.LocalFile
@@ -261,5 +262,26 @@ class DeviceDbAndSyncTests {
         } finally {
             baseContext.deleteSharedPreferences(prefsName)
         }
+    }
+
+    @Test
+    fun appVersionInfoParsesLiveServerApkContract() {
+        val json = """
+            {
+              "version_name": "1.1",
+              "version_code": 2,
+              "notes": "Self-update and libraries",
+              "uploaded_at": "2026-12-13T22:24:39+00:00",
+              "size_bytes": 5123456,
+              "sha256": "AABBCCDD"
+            }
+        """.trimIndent()
+        val info = AppVersionInfo.fromJson(json)
+        assertEquals(2L, info.versionCode)
+        assertEquals("1.1", info.versionName)
+        assertEquals("Self-update and libraries", info.notes)
+        assertEquals("2026-12-13T22:24:39+00:00", info.uploadedAt)
+        assertEquals(5123456L, info.sizeBytes)
+        assertEquals("aabbccdd", info.sha256)
     }
 }

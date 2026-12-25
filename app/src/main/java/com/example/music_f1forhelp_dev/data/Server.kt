@@ -86,12 +86,12 @@ object Server {
         }
     }
 
-    fun fetchAppVersion(baseUrl: String, password: String): AppVersionInfo {
-        val body = getText("$baseUrl/app/version", baseUrl, password)
+    fun fetchAppVersion(baseUrl: String, password: String): AppVersionInfo? {
+        val body = getTextOrNullOn404("$baseUrl/apk/version", baseUrl, password) ?: return null
         return try {
-            AppVersionInfo.fromJson(body, baseUrl)
+            AppVersionInfo.fromJson(body)
         } catch (error: Exception) {
-            throw ServerException("Invalid /app/version response: ${error.message}")
+            throw ServerException("Invalid /apk/version response: ${error.message}")
         }
     }
 
@@ -132,19 +132,20 @@ object Server {
     }
 
     fun downloadApk(
-        apkUrl: String,
+        versionCode: Long,
+        expectedSize: Long,
         baseUrl: String,
         password: String,
         destination: File,
         onProgress: (receivedBytes: Long, totalBytes: Long) -> Boolean,
     ) {
         download(
-            url = apkUrl,
+            url = "$baseUrl/apk/download/$versionCode",
             baseUrl = baseUrl,
             password = password,
             destination = destination,
             allowResume = true,
-            expectedSize = -1L,
+            expectedSize = expectedSize,
             onProgress = onProgress,
         )
     }
@@ -166,7 +167,15 @@ object Server {
         baseUrl: String,
         password: String,
         allowRetry: Boolean = true,
-    ): String {
+    ): String = getTextOrNullOn404(url, baseUrl, password, allowNotFound = false, allowRetry = allowRetry)!!
+
+    private fun getTextOrNullOn404(
+        url: String,
+        baseUrl: String,
+        password: String,
+        allowNotFound: Boolean = true,
+        allowRetry: Boolean = true,
+    ): String? {
         val connection = open(url, "GET")
         try {
             val code = connection.responseCode
@@ -174,8 +183,11 @@ object Server {
                 connection.disconnect()
                 if (!allowRetry) throw ServerException("The password was not accepted.")
                 val failure = login(baseUrl, password)
-                    ?: return getText(url, baseUrl, password, allowRetry = false)
+                    ?: return getTextOrNullOn404(url, baseUrl, password, allowNotFound = allowNotFound, allowRetry = false)
                 throw ServerException(failure)
+            }
+            if (allowNotFound && code == 404) {
+                return null
             }
             if (code != 200) {
                 throw ServerException("$baseUrl answered $code for ${URL(url).path}.")
